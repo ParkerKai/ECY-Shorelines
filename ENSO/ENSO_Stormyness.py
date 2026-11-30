@@ -72,8 +72,8 @@ pot_exceed_per_year_min = 1
 pot_exceed_per_year_max = 7
 
 # El Nino peak years; each ENSO year runs Mar(year-1) -> Feb(year)
-enso_peak_years = [1983, 1998, 2016]
-enso_year_labels = {1983: "1982-1983", 1998: "1997-1998", 2016: "2015-2016"}
+enso_peak_years = [1983, 1998, 2016, 2026]
+enso_year_labels = {1983: "1982-1983", 1998: "1997-1998", 2016: "2015-2016", 2026: "2025-2026"}
 detrend_timeseries_before_pot = True
 
 # ===============================================================================
@@ -214,7 +214,7 @@ def yearly_stat_figure(
     fig, axes = _grid(len(stations))
     
     # Define colors for each El Niño year
-    enso_colors = {1983: "#1f77b4", 1998: "#ff7f0e", 2016: "#2ca02c"}
+    enso_colors = {1983: "#1f77b4", 1998: "#ff7f0e", 2016: "#2ca02c", 2026: "#d62728"}
 
     for ax, stat in zip(axes, stations):
         sub = yearly[yearly["station"] == stat]

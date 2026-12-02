@@ -43,47 +43,27 @@ from POT_Extremes_XR import compute_return_intervals_forwardstop_map
 # Configuration
 # ===============================================================================
 
-# Tide gauge data location
-TIDE_GAUGE_ARCHIVE = Path(
-    r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\TideGauge\Hourly"
-)
-
-# Output directory for all results
-OUTPUT_DIR = Path(
-    r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Projects\Nowcasting\Figures"
-)
-
 # Extreme value analysis parameters
 RETURN_PERIODS = np.array([1, 5, 10, 25, 50, 100])
 MIN_EVENTS_PER_YEAR = 1  # ForwardStop threshold search: declustered events per year
-MAX_EVENTS_PER_YEAR = 7
+MAX_EVENTS_PER_YEAR = 5
 DECLUSTER_HOURS = 72  # Minimum separation between independent events (hours)
 
 # King tide search: each winter (labelled by the year it starts in Oct) is searched
 # from Oct 1 to Mar 31 and the top N non-overlapping 5-day periods are found automatically.
 KING_TIDE_SEARCH = ((10, 1), (3, 31))
 KING_TIDE_N_PERIODS = 3
-KING_TIDE_MIN_SEPARATION_DAYS = 20  # Min spacing between period starts (king tides recur ~ every 29.5 d)
+KING_TIDE_MIN_SEPARATION_DAYS = (
+    20  # Min spacing between period starts (king tides recur ~ every 29.5 d)
+)
 KING_TIDE_PERIOD_NAMES = [f"Period_{i + 1}" for i in range(KING_TIDE_N_PERIODS)]
 
 KING_TIDE_WINDOW_DAYS = 5  # Length of each king tide period (days)
-KING_TIDE_MIN_COVERAGE = 0.9  # Minimum fraction of hourly predictions in a search window
+KING_TIDE_MIN_COVERAGE = (
+    0.9  # Minimum fraction of hourly predictions in a search window
+)
 OBS_MIN_COVERAGE = 0.5  # Minimum fraction of observed hours in a king tide period
 
-# NOAA tide gauge metadata
-GAUGES = {
-    "9443090": "Neah Bay",
-    "9444090": "Port Angeles",
-    "9444900": "Port Townsend",
-    "9447130": "Seattle",
-    "9446484": "Tacoma",
-    "9449880": "Friday Harbor",
-    "9449424": "Cherry Point",
-    "9442396": "La Push",
-    "9440910": "Toke Point",
-    "9441102": "Westport",
-    "9440581": "Cape Disappointment",
-}
 
 def _highlight_year(ax, year: Optional[int]) -> None:
     """Shade the upcoming winter on a by-year axis."""
@@ -130,13 +110,19 @@ class KingTideDetector:
         for year in range(predicted.index.year.min(), predicted.index.year.max() + 1):
             start = pd.Timestamp(year, sm, sd)
             end = pd.Timestamp(year + (em < sm), em, ed) + pd.Timedelta(days=1)
-            if start < predicted.index[0] or end - pd.Timedelta(hours=1) > predicted.index[-1]:
+            if (
+                start < predicted.index[0]
+                or end - pd.Timedelta(hours=1) > predicted.index[-1]
+            ):
                 continue
 
             segment = predicted.loc[start : end - pd.Timedelta(minutes=1)]
             expected_hours = (end - start) / pd.Timedelta(hours=1)
             # Count distinct hours so hourly and 6-min data are treated alike
-            if segment.index.floor("h").nunique() < KING_TIDE_MIN_COVERAGE * expected_hours:
+            if (
+                segment.index.floor("h").nunique()
+                < KING_TIDE_MIN_COVERAGE * expected_hours
+            ):
                 continue
 
             for name, info in zip(
@@ -214,8 +200,15 @@ class KingTideDetector:
 
         # Tick labels use a non-leap reference year
         ticks = pd.to_datetime(
-            ["2001-10-01", "2001-11-01", "2001-12-01", "2002-01-01",
-             "2002-02-01", "2002-03-01", "2002-04-01"]
+            [
+                "2001-10-01",
+                "2001-11-01",
+                "2001-12-01",
+                "2002-01-01",
+                "2002-02-01",
+                "2002-03-01",
+                "2002-04-01",
+            ]
         )
         ax.set_yticks((ticks - pd.Timestamp("2001-10-01")).days)
         ax.set_yticklabels(ticks.strftime("%b %d"))
@@ -273,7 +266,9 @@ class ExtremeValueAnalyzer:
         """Select threshold (ForwardStop), decluster, and compute return levels."""
         self.da = self._to_dataarray()
         # Dense grid is appended so the fitted curve comes from the same single fit
-        self.rp_dense = np.logspace(0, np.log10(max(200, self.return_periods.max())), 60)
+        self.rp_dense = np.logspace(
+            0, np.log10(max(200, self.return_periods.max())), 60
+        )
         self.rp_all = np.unique(np.concatenate([self.return_periods, self.rp_dense]))
         self.ds, extreme_ds = compute_return_intervals_forwardstop_map(
             self.da,
@@ -290,8 +285,9 @@ class ExtremeValueAnalyzer:
         )
         idx = extreme_ds["extreme_time_index"].values[0]
         idx = idx[idx >= 0]
+        # Use original water levels, not detrended values, for event extraction
         self.events = pd.Series(
-            self.da.values[0][idx], index=pd.DatetimeIndex(self.da["time"].values[idx])
+            self.water_levels.iloc[idx].values, index=pd.DatetimeIndex(self.da["time"].values[idx])
         ).sort_values(ascending=False)
         return self.ds
 
@@ -327,16 +323,25 @@ class ExtremeValueAnalyzer:
 
         fig, ax = plt.subplots(figsize=(10, 6))
         ax.semilogx(rp_smooth, rl, "b-", lw=2, label="Fitted GPD")
-        ax.scatter(emp_rp, self.events.values, s=25, color="gray", alpha=0.7,
-                   label="Empirical (declustered events)")
+        ax.scatter(
+            emp_rp,
+            self.events.values,
+            s=25,
+            color="gray",
+            alpha=0.7,
+            label="Empirical (declustered events)",
+        )
         ax.axhline(self.threshold, color="k", ls=":", lw=1, label="POT threshold")
         ax.set_xlabel("Return period (years)")
-        ax.set_ylabel(f"Water level (m {self.datum})" if self.datum else "Water level (m)")
+        ax.set_ylabel(
+            f"Water level (m {self.datum})" if self.datum else "Water level (m)"
+        )
         ax.set_title("GPD Fit: Extreme Water Levels", fontweight="bold")
         ax.set_xlim(left=0.5)
         ax.legend()
         ax.grid(True, alpha=0.3, which="both")
         return fig
+
 
 # ===============================================================================
 # Helper Functions
@@ -386,7 +391,9 @@ def _observed_period(water_levels: pd.DataFrame, info: Dict) -> pd.DataFrame:
     """Data for a king tide period; observations are masked if hourly coverage < OBS_MIN_COVERAGE."""
     start = info["start_time"]
     p = water_levels.loc[
-        start : start + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS) - pd.Timedelta(minutes=1)
+        start : start
+        + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS)
+        - pd.Timedelta(minutes=1)
     ]
     obs_hours = p["waterlevel"].dropna().index.floor("h").nunique()
     if obs_hours < OBS_MIN_COVERAGE * KING_TIDE_WINDOW_DAYS * 24:
@@ -421,14 +428,25 @@ def king_tide_metrics(
     return pd.DataFrame(rows)
 
 
-def plot_king_tide_metric_boxplots(metrics: pd.DataFrame, datum: str = "") -> plt.Figure:
+def plot_king_tide_metric_boxplots(
+    metrics: pd.DataFrame, datum: str = ""
+) -> plt.Figure:
     """One axis per metric; one box per king tide period, sampled over all years."""
     fig, axes = plt.subplots(1, len(METRICS), figsize=(5 * len(METRICS), 5))
     for ax, (col, title) in zip(axes, METRICS.items()):
-        data = [metrics.loc[metrics["period"] == n, col].dropna() for n in KING_TIDE_PERIOD_NAMES]
-        ax.boxplot(data, tick_labels=[n.replace("_", " ") for n in KING_TIDE_PERIOD_NAMES])
+        data = [
+            metrics.loc[metrics["period"] == n, col].dropna()
+            for n in KING_TIDE_PERIOD_NAMES
+        ]
+        ax.boxplot(
+            data, tick_labels=[n.replace("_", " ") for n in KING_TIDE_PERIOD_NAMES]
+        )
         ax.set_title(title, fontweight="bold")
-        ax.set_ylabel(f"Water level (m {datum})" if datum and col != "max_ntr" else "Water level (m)")
+        ax.set_ylabel(
+            f"Water level (m {datum})"
+            if datum and col != "max_ntr"
+            else "Water level (m)"
+        )
         ax.grid(True, alpha=0.3)
     fig.tight_layout()
     return fig
@@ -438,17 +456,35 @@ def plot_king_tide_metric_timeseries(
     metrics: pd.DataFrame, datum: str = "", upcoming_year: Optional[int] = None
 ) -> plt.Figure:
     """One axis per metric; one line per king tide period across years."""
-    fig, axes = plt.subplots(len(METRICS), 1, figsize=(12, 3.5 * len(METRICS)), sharex=True)
+    fig, axes = plt.subplots(
+        len(METRICS), 1, figsize=(12, 3.5 * len(METRICS)), sharex=True
+    )
     colors = plt.cm.viridis(np.linspace(0, 0.85, KING_TIDE_N_PERIODS))
     for ax, (col, title) in zip(axes, METRICS.items()):
         for name, color in zip(KING_TIDE_PERIOD_NAMES, colors):
             d = metrics[metrics["period"] == name]
-            ax.plot(d["year"], d[col], "o-", color=color, alpha=0.8, label=name.replace("_", " "))
+            ax.plot(
+                d["year"],
+                d[col],
+                "o-",
+                color=color,
+                alpha=0.8,
+                label=name.replace("_", " "),
+            )
         _highlight_year(ax, upcoming_year)
         ax.set_title(title, loc="left", fontweight="bold")
-        ax.set_ylabel(f"Water level (m {datum})" if datum and col != "max_ntr" else "Water level (m)")
+        ax.set_ylabel(
+            f"Water level (m {datum})"
+            if datum and col != "max_ntr"
+            else "Water level (m)"
+        )
         ax.grid(True, alpha=0.3)
-    axes[0].legend(loc="lower right", bbox_to_anchor=(1, 1), ncol=KING_TIDE_N_PERIODS, frameon=False)
+    axes[0].legend(
+        loc="lower right",
+        bbox_to_anchor=(1, 1),
+        ncol=KING_TIDE_N_PERIODS,
+        frameon=False,
+    )
     axes[-1].set_xlabel("Winter start year (Oct)")
     fig.tight_layout()
     return fig
@@ -470,7 +506,8 @@ def upcoming_king_tides(
         if info is None:
             continue
         period = water_levels.loc[
-            info["start_time"] : info["start_time"] + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS)
+            info["start_time"] : info["start_time"]
+            + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS)
         ]
         past = hist.loc[hist["period"] == name, "max_tide"].dropna()
         max_tide = period["predicted_wl"].max()
@@ -484,8 +521,14 @@ def upcoming_king_tides(
                 "mean_hhw": info["mean_hhw"],
                 "hist_mean_max_tide": past.mean(),
                 "hist_max_tide": past.max(),
-                "percentile_vs_hist": 100 * (past < max_tide).mean() if len(past) else np.nan,
-                "status": "past" if end < now else "in progress" if info["start_time"] <= now else "upcoming",
+                "percentile_vs_hist": 100 * (past < max_tide).mean()
+                if len(past)
+                else np.nan,
+                "status": "past"
+                if end < now
+                else "in progress"
+                if info["start_time"] <= now
+                else "upcoming",
                 "max_observed_so_far": period["waterlevel"].max(),
             }
         )
@@ -508,14 +551,22 @@ def plot_upcoming_winter(
 
     fig, ax = plt.subplots(figsize=(14, 6))
     ax.plot(w.index, w["predicted_wl"], color="tab:blue", lw=0.6, label="Predicted")
-    ax.plot(w.index, w["waterlevel"], color="tab:red", lw=0.6, alpha=0.8, label="Observed")
+    ax.plot(
+        w.index, w["waterlevel"], color="tab:red", lw=0.6, alpha=0.8, label="Observed"
+    )
     for name in KING_TIDE_PERIOD_NAMES:
         info = king_tides.get(name, {}).get(upcoming_year)
         if info is None:
             continue
         s = info["start_time"]
-        ax.axvspan(s, s + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS), color="orange", alpha=0.3)
-        peak = w["predicted_wl"].loc[s : s + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS)].max()
+        ax.axvspan(
+            s, s + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS), color="orange", alpha=0.3
+        )
+        peak = (
+            w["predicted_wl"]
+            .loc[s : s + pd.Timedelta(days=KING_TIDE_WINDOW_DAYS)]
+            .max()
+        )
         ax.annotate(
             f"{name.replace('_', ' ')}\n{info['peak_time']:%b %d}\n{peak:.2f} m",
             (info["peak_time"], peak),
@@ -528,184 +579,11 @@ def plot_upcoming_winter(
     if start <= now <= end:
         ax.axvline(now, color="k", ls="--", lw=1, label="Now")
     ax.set_ylabel(f"Water level (m {datum})" if datum else "Water level (m)")
-    ax.set_title(f"King Tides: Winter {upcoming_year}-{upcoming_year + 1}", fontweight="bold")
+    ax.set_title(
+        f"King Tides: Winter {upcoming_year}-{upcoming_year + 1}", fontweight="bold"
+    )
     ax.set_ylim(top=w["predicted_wl"].max() + 0.5)
     ax.grid(True, alpha=0.3)
     ax.legend(loc="lower right", ncol=3)
     fig.tight_layout()
     return fig
-
-
-def load_gauge_datum(gauge_id: str) -> str:
-    """Read the vertical datum from the metadata_*_<id>.json sidecar ('' if unavailable)."""
-    folder = TIDE_GAUGE_ARCHIVE / f"NOAA_TG_{gauge_id}"
-    for f in folder.glob(f"metadata_*_{gauge_id}.json"):
-        with open(f) as fh:
-            return str(json.load(fh).get("Datum", ""))
-    return ""
-
-
-def load_tide_gauge_data(gauge_id: str) -> pd.DataFrame:
-    """
-    Load hourly tide gauge data (same archive layout as ENSO_Stormyness.py).
-
-    Parameters
-    ----------
-    gauge_id : str
-        NOAA tide gauge ID
-
-    Returns
-    -------
-    pd.DataFrame
-        Hourly DatetimeIndex with columns 'waterlevel' (observed, m),
-        'predicted_wl' (predicted tide, m) and 'ntr' (observed - predicted, m).
-        Predictions can extend beyond the observed record (waterlevel is NaN there).
-    """
-    path = TIDE_GAUGE_ARCHIVE / f"NOAA_TG_{gauge_id}" / "combined_resolved.parquet"
-    if not path.exists():
-        raise FileNotFoundError(f"No data found for gauge {gauge_id}: {path}")
-
-    df = pd.read_parquet(path)
-    df["t"] = pd.to_datetime(df["t"])
-    df = df.sort_values("t").drop_duplicates("t").set_index("t")
-
-    out = pd.DataFrame(
-        {
-            "waterlevel": pd.to_numeric(df["v_obs"], errors="coerce"),
-            "predicted_wl": pd.to_numeric(df["v_pred"], errors="coerce"),
-        }
-    )
-    out["ntr"] = out["waterlevel"] - out["predicted_wl"]
-    out.index.name = "time"
-    return out
-
-
-def extract_predicted_tides(water_levels: pd.DataFrame) -> pd.DataFrame:
-    """
-    Extract predicted tides from water level dataset.
-
-    Parameters
-    ----------
-    water_levels : pd.DataFrame
-        Water level data loaded from tide gauge archive.
-        Expected to have 'predicted_wl' or similar column.
-
-    Returns
-    -------
-    pd.DataFrame
-        Predicted water levels with DatetimeIndex
-    """
-    # Look for predicted tide column
-    predicted_cols = [
-        col
-        for col in water_levels.columns
-        if "predicted" in col.lower() or "pred" in col.lower()
-    ]
-
-    if predicted_cols:
-        logging.info(f"Using column '{predicted_cols[0]}' for predicted tides")
-        return water_levels[[predicted_cols[0]]].rename(
-            columns={predicted_cols[0]: "predicted_wl"}
-        )
-
-    # If no predicted column, raise error
-    raise ValueError(
-        f"No predicted tide column found in data. "
-        f"Available columns: {list(water_levels.columns)}"
-    )
-
-
-def calculate_ntr(observed_wl: pd.Series, predicted_wl: pd.Series) -> pd.Series:
-    """
-    Calculate non-tidal residual (NTR).
-
-    Parameters
-    ----------
-    observed_wl : pd.Series
-        Observed water levels
-    predicted_wl : pd.Series
-        Predicted water levels (astronomical tides only)
-
-    Returns
-    -------
-    pd.Series
-        NTR = observed - predicted (includes meteorological effects, etc.)
-    """
-    return observed_wl - predicted_wl
-
-
-# ===============================================================================
-# Main Analysis Workflow
-# ===============================================================================
-
-
-def run_analysis(gauge_id: str):
-    """
-    Run complete analysis for a tide gauge.
-
-    Parameters
-    ----------
-    gauge_id : str
-        NOAA tide gauge ID
-    """
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(levelname)s - %(message)s",
-    )
-
-    gauge_name = GAUGES.get(gauge_id, gauge_id)
-    logging.info(f"Starting analysis for {gauge_name} ({gauge_id})")
-
-    # Load data
-    logging.info("Loading water level data...")
-    water_levels = load_tide_gauge_data(gauge_id)
-
-    # Extract predicted tides, limited to the observed record
-    logging.info("Extracting predicted tides from dataset...")
-    observed = water_levels["waterlevel"].dropna()
-    predicted_wl = extract_predicted_tides(water_levels).loc[
-        observed.index[0] : observed.index[-1]
-    ]
-
-    # Detect king tides
-    logging.info("Detecting king tides...")
-    detector = KingTideDetector(predicted_wl)
-    king_tides = detector.find_king_tides()
-
-    # Plot king tide timing
-    fig = detector.plot_king_tide_timing(king_tides)
-    output_file = OUTPUT_DIR / f"{gauge_id}_king_tide_timing.png"
-    fig.savefig(output_file, dpi=150, bbox_inches="tight")
-    logging.info(f"Saved: {output_file}")
-    plt.close(fig)
-
-    fig = plot_king_tide_levels(king_tides, water_levels, load_gauge_datum(gauge_id))
-    output_file = OUTPUT_DIR / f"{gauge_id}_king_tide_levels.png"
-    fig.savefig(output_file, dpi=150, bbox_inches="tight")
-    logging.info(f"Saved: {output_file}")
-    plt.close(fig)
-
-    # Extreme value analysis
-    logging.info("Running extreme value analysis...")
-    wl_series = observed
-
-    analyzer = ExtremeValueAnalyzer(wl_series, datum=load_gauge_datum(gauge_id))
-    analyzer.run()
-    logging.info(f"Return levels:\n{analyzer.return_levels()}")
-
-    # Plot GPD fit
-    fig = analyzer.plot_gpd_fit()
-    output_file = OUTPUT_DIR / f"{gauge_id}_gpd_fit.png"
-    fig.savefig(output_file, dpi=150, bbox_inches="tight")
-    logging.info(f"Saved: {output_file}")
-    plt.close(fig)
-
-    logging.info("Analysis complete!")
-
-
-if __name__ == "__main__":
-    # Example: analyze Seattle tide gauge
-    gauge_id = "9449424"
-    run_analysis(gauge_id)

@@ -13,9 +13,9 @@ Uses the outputs of TransectShorelineChangeContour.py:
   2. The current shoreline at each transect is the MHHW crossing from the most
      recent scan used in the fit. The MHHW contour pieces those crossings lie on
      (kept within PIECE_CLIP_M of them) form the current shoreline line.
-  3. Retreat at each transect is -rate_smooth * horizon where the smoothed rate is
-     negative, else 0, capped at the landward length of the transect left beyond
-     the crossing.
+  3. Retreat at each transect is -rate * horizon (raw or smoothed rate), signed:
+     positive is landward (erosion), negative is seaward (accretion). It is capped
+     at the length of the transect beyond the crossing on that side.
   4. As with the MHHW datum surface, the projected shoreline is a contour: on a
      RES_M grid (in TILE_M tiles), the signed distance to the current shoreline
      minus the IDW-interpolated retreat is contoured at 0. Where retreat is 0 this
@@ -24,16 +24,19 @@ Uses the outputs of TransectShorelineChangeContour.py:
      pixel then comes from its nearest segment. Pixels past the open ends of a
      piece are left out, so the contour stops at gaps in the shoreline.
   5. The hazard zone polygon is the landward area between the current shoreline
-     and the projected shoreline.
+     and the projected shoreline (eroding stretches only; accretion adds no zone).
 
 Output, in OUT_ROOT / <region> / OUT_NAME:
   shoreline_current   current MHHW shoreline pieces
   qa_points           per transect, at its current shoreline crossing: raw rate
                       (rate_m_yr), Hampel flag and cleaned rate, smoothed rate,
                       smooth_minus_raw_m_yr, sign_flip (smoothing changed the
-                      sign), and the retreat used for each horizon
-  shoreline_<N>yr     projected shoreline for each horizon
-  zone_<N>yr          erosion hazard zone polygons for each horizon
+                      sign), and the signed retreat used for each horizon
+                      (negative = seaward advance)
+  shoreline_<N>yr     projected shoreline for each horizon, from the raw (unsmoothed) rate
+  zone_<N>yr          erosion hazard zone polygons for each horizon, from the raw rate
+  shoreline_<N>yr_sm, zone_<N>yr_sm   the same from the smoothed rate
+  (qa_points eroding/retreat_/clipped_ columns carry the same "" / "_sm" suffix)
 """
 
 import time
@@ -66,12 +69,15 @@ gdal.UseExceptions()
 
 OUT_NAME = "erosion_hazard_zone.gpkg"
 HORIZONS_YR = [30, 70]
+# Layer/column suffix: "" for projections from the raw rate, "_sm" for the smoothed rate.
+VARIANTS = {"": "rate_m_yr", "_sm": "rate_smooth_m_yr"}
 
 # Alongshore smoothing of the rates (by measure_m within a path_id).
-SMOOTH_SIGMA_M = 10.0
+SMOOTH_SIGMA_M = 8.0
 SMOOTH_TRUNCATE = 3.0
+
 # Floor on ci95 for the 1/ci95^2 weights, so near-zero intervals do not dominate.
-CI_FLOOR_M_YR = 0.05
+CI_FLOOR_M_YR = 0.025
 HAMPEL_HALF_M = 3 * SMOOTH_SIGMA_M
 HAMPEL_K = 3.0
 MAD_FLOOR_M_YR = 0.01
@@ -79,7 +85,7 @@ MAD_FLOOR_M_YR = 0.01
 # Projection surface.
 RES_M = 1.0
 TILE_M = 1000.0
-# Extra distance beyond the largest retreat over which the surface is built (m).
+# Extra distance beyond the largest retreat or advance over which the surface is built (m).
 PAD_M = 20.0
 # Current-shoreline contour pieces are kept within this distance of their crossings (m).
 PIECE_CLIP_M = 10.0
@@ -181,14 +187,18 @@ def transect_points(region, rates):
     )
     df = df.sort_values(["path_id", "measure_m"], ignore_index=True)
 
-    room = np.maximum(shapely.length(df["line"].to_numpy()) - df["dist_m"].to_numpy(), 0.0)
-    eroding = df["rate_smooth_m_yr"].to_numpy() < 0
+    # Transects run seaward -> landward, so dist_m is the room on the seaward side.
+    seaward = np.maximum(df["dist_m"].to_numpy(), 0.0)
+    landward = np.maximum(shapely.length(df["line"].to_numpy()) - seaward, 0.0)
     extra = {}
-    for h in HORIZONS_YR:
-        retreat = np.where(eroding, -df["rate_smooth_m_yr"].to_numpy() * h, 0.0)
-        extra[f"clipped_{h}yr"] = retreat > room
-        extra[f"retreat_{h}yr_m"] = np.minimum(retreat, room)
-    return df.assign(eroding=eroding, **extra)
+    for v, col in VARIANTS.items():
+        rate = df[col].to_numpy()
+        extra[f"eroding{v}"] = rate < 0
+        for h in HORIZONS_YR:
+            retreat = -rate * h
+            extra[f"clipped_{h}yr{v}"] = (retreat > landward) | (-retreat > seaward)
+            extra[f"retreat_{h}yr{v}_m"] = np.clip(retreat, -seaward, landward)
+    return df.assign(**extra)
 
 
 def qa_points(pts):
@@ -196,9 +206,10 @@ def qa_points(pts):
     cols = (
         KEYS
         + ["measure_m", "scan", "scan_year", "dist_m", "change", "ci95_m_yr",
-           "rate_m_yr", "outlier", "rate_clean_m_yr", "rate_smooth_m_yr", "eroding"]
-        + [f"{p}_{h}yr{s}" for h in HORIZONS_YR
-           for p, s in (("retreat", "_m"), ("clipped", ""))]
+           "rate_m_yr", "outlier", "rate_clean_m_yr", "rate_smooth_m_yr"]
+                   + [f"eroding{v}" for v in VARIANTS]
+                   + [c for h in HORIZONS_YR for v in VARIANTS
+                      for c in (f"retreat_{h}yr{v}_m", f"clipped_{h}yr{v}")]
     )
     qa = pts[cols].assign(
         smooth_minus_raw_m_yr=pts["rate_smooth_m_yr"] - pts["rate_m_yr"],
@@ -337,14 +348,17 @@ def project(pts, shore):
     seg_geoms = shapely.linestrings(np.stack([a, seg["b"]], axis=1))
     tree = shapely.STRtree(seg_geoms)
     kd = cKDTree(pts[["x", "y"]].to_numpy())
-    retreat = {h: pts[f"retreat_{h}yr_m"].to_numpy() for h in HORIZONS_YR}
-    halo = max(max(r.max() for r in retreat.values()), 0.0) + PAD_M
+    retreat = {
+        (h, v): pts[f"retreat_{h}yr{v}_m"].to_numpy()
+        for h in HORIZONS_YR for v in VARIANTS
+    }
+    halo = max(np.abs(r).max() for r in retreat.values()) + PAD_M
     n = int(round((TILE_M + 2 * halo) / RES_M))
     k = min(IDW_NEIGHBOURS, len(pts))
 
     x0, y0, x1, y1 = shapely.total_bounds(seg_geoms)
     x0, y0 = np.floor(x0 / TILE_M) * TILE_M, np.floor(y0 / TILE_M) * TILE_M
-    parts = {h: {"lines": [], "zones": []} for h in HORIZONS_YR}
+    parts = {k: {"lines": [], "zones": []} for k in retreat}
     for tx in np.arange(x0, x1, TILE_M):
         for ty in np.arange(y0, y1, TILE_M):
             core = shapely.box(tx, ty, tx + TILE_M, ty + TILE_M)
@@ -400,14 +414,14 @@ def project(pts, shore):
                 flip[tuple(hi)] |= jump
             smooth = ~flip[r, c]
             w = 1.0 / np.maximum(dist, RES_M) ** IDW_POWER
-            for h in HORIZONS_YR:
-                rp = (w * retreat[h][idx]).sum(axis=1) / w.sum(axis=1)
+            for key in retreat:
+                rp = (w * retreat[key][idx]).sum(axis=1) / w.sum(axis=1)
                 f = np.full((n, n), NODATA, dtype="float32")
                 f[r[smooth], c[smooth]] = (signed - rp)[smooth]
                 for g in contour_zero(f, transform):
                     g = shapely.intersection(g, core)
                     if not g.is_empty:
-                        parts[h]["lines"].append(g)
+                        parts[key]["lines"].append(g)
                 # The zone includes the shoreline pixels so it is not split from them.
                 zone = np.zeros((n, n), dtype="uint8")
                 zone[r, c] = (rp > 0) & (signed < rp) & (signed > -RES_M)
@@ -420,23 +434,24 @@ def project(pts, shore):
                     ]
                     g = shapely.intersection(shapely.union_all(polys), core)
                     if not g.is_empty:
-                        parts[h]["zones"].append(g)
+                        parts[key]["zones"].append(g)
 
     out = {}
-    for h in HORIZONS_YR:
-        merged = shapely.line_merge(shapely.union_all(parts[h]["lines"]))
+    for key in retreat:
+        h = key[0]
+        merged = shapely.line_merge(shapely.union_all(parts[key]["lines"]))
         merged = [
             g for g in shapely.get_parts(merged)
             if g.geom_type == "LineString" and g.length >= MIN_LINE_LEN_M
         ]
         zone = shapely.make_valid(
-            shapely.union_all(parts[h]["zones"]).simplify(RES_M / 2)
+            shapely.union_all(parts[key]["zones"]).simplify(RES_M / 2)
         )
         zone = [
             g for g in shapely.get_parts(zone)
             if g.geom_type == "Polygon" and g.area >= MIN_ZONE_AREA_M2
         ]
-        out[h] = (
+        out[key] = (
             gpd.GeoDataFrame(
                 {"horizon_yr": h, "length_m": shapely.length(merged)},
                 geometry=merged, crs=OUTPUT_CRS,
@@ -465,10 +480,12 @@ def process_region(region):
     shore = orient_shoreline(current_shoreline(region, pts), pts)
     print(f"  {len(pts)} transects on {len(shore)} current shoreline pieces")
     for h in HORIZONS_YR:
-        print(
-            f"  {h} yr: max retreat {pts[f'retreat_{h}yr_m'].max():.1f} m, "
-            f"{int(pts[f'clipped_{h}yr'].sum())} capped at the transect end"
-        )
+        for v in VARIANTS:
+            r = pts[f"retreat_{h}yr{v}_m"]
+            print(
+                f"  {h} yr{v}: max retreat {r.max():.1f} m, max advance {-r.min():.1f} m, "
+                f"{int(pts[f'clipped_{h}yr{v}'].sum())} capped at the transect end"
+            )
 
     projected = project(pts, shore)
 
@@ -478,14 +495,14 @@ def process_region(region):
     pyogrio.write_dataframe(
         qa_points(pts), out_path, layer="qa_points", driver="GPKG", append=True
     )
-    for h, (lines, zones) in projected.items():
-        for layer, gdf in ((f"shoreline_{h}yr", lines), (f"zone_{h}yr", zones)):
+    for (h, v), (lines, zones) in projected.items():
+        for layer, gdf in ((f"shoreline_{h}yr{v}", lines), (f"zone_{h}yr{v}", zones)):
             if len(gdf):
                 pyogrio.write_dataframe(
                     gdf, out_path, layer=layer, driver="GPKG", append=True
                 )
         print(
-            f"  {h} yr: {len(lines)} lines ({lines['length_m'].sum() / 1e3:.1f} km), "
+            f"  {h} yr{v}: {len(lines)} lines ({lines['length_m'].sum() / 1e3:.1f} km), "
             f"{len(zones)} zone polygons ({zones['area_m2'].sum() / 1e4:.1f} ha)"
         )
     print(f"Wrote {out_path} ({time.time() - started:.0f} s)")

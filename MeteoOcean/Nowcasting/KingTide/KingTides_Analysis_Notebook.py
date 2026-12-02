@@ -1,8 +1,8 @@
 """
-Interactive Jupyter-style script for King Tides and Extreme Value Analysis.
+Jupyter-style script for King Tides and Extreme Value Analysis.
 
-Run this script interactively to:
-1. Select a tide gauge by NOAA ID
+Set GAUGE_ID below, then run this script to:
+1. Use the tide gauge set by GAUGE_ID (NOAA ID)
 2. Load water level data
 3. Detect king tides for three seasonal periods
 4. Create boxplots of king tide metrics
@@ -17,25 +17,76 @@ import numpy as np
 import matplotlib.pyplot as plt
 import logging
 
-from TG_Supplement import supplement_tide_gauge_data, upcoming_winter_year
-from TideGaugeAnalysis_KingTidesExtreme import (
-    GAUGES,
-    OUTPUT_DIR,
-    KingTideDetector,
-    ExtremeValueAnalyzer,
+from TideGauge_helpers import (
+    supplement_tide_gauge_data,
+    upcoming_winter_year,
     load_tide_gauge_data,
     load_gauge_datum,
+    load_gauge_coordinates,
+    extract_predicted_tides,
+    calculate_ntr,
+)
+from TideGaugeAnalysis_KingTidesExtreme import (
+    KingTideDetector,
+    ExtremeValueAnalyzer,
     plot_king_tide_levels,
     king_tide_metrics,
     plot_king_tide_metric_boxplots,
     plot_king_tide_metric_timeseries,
     upcoming_king_tides,
     plot_upcoming_winter,
-    extract_predicted_tides,
-    calculate_ntr,
+)
+from STOFS_downloader import download_stofs_forecasts
+
+# ===============================================================================
+# CONFIGURATION
+# ===============================================================================
+
+# Output directory for all results
+OUTPUT_DIR = Path(
+    r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Projects\Nowcasting\Figures"
 )
 
+# Tide gauge to analyze (key of GAUGES)
+GAUGE_ID = "9449424"  # Cherry Point
+
+# NOAA tide gauges (gauge_id: name)
+# Coordinates will be loaded from metadata files
+GAUGES = {
+    "9443090": "Neah Bay",
+    "9444090": "Port Angeles",
+    "9444900": "Port Townsend",
+    "9447130": "Seattle",
+    "9446484": "Tacoma",
+    "9449880": "Friday Harbor",
+    "9449424": "Cherry Point",
+    "9442396": "La Push",
+    "9440910": "Toke Point",
+    "9441102": "Westport",
+    "9440581": "Cape Disappointment",
+}
+
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# ===============================================================================
+# STOFS FORECAST CONFIGURATION
+# ===============================================================================
+
+# Download STOFS forecasts? (SSCOFS and STOFS3D water level predictions)
+DOWNLOAD_STOFS = True
+
+# Output directory for forecast data (None uses NOAA default: D:\Data\WL_Forecast)
+STOFS_OUTPUT_DIR = Path(
+    r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Projects\Nowcasting\STOFS_Forecasts"
+)
+
+# STOFS forecast configuration
+STOFS_DOWNLOAD_SSCOFS = True  # Strait of San Juan de Fuca model
+STOFS_DOWNLOAD_STOFS3D = True  # STOFS-3D-Pacific model
+STOFS_SOURCE = "station"  # "station" (small, recommended) or "mesh" (nearest node)
+STOFS_VERIFY_SSL = False  # Set to True if behind firewall without SSL issues
+
+
 
 # ===============================================================================
 # STEP 1: SELECT TIDE GAUGE
@@ -49,8 +100,7 @@ print("\nAvailable NOAA Tide Gauges:")
 for gauge_id, name in GAUGES.items():
     print(f"  {gauge_id}: {name}")
 
-# Interactive selection
-gauge_id = input("\nEnter tide gauge ID: ").strip()
+gauge_id = GAUGE_ID
 
 if gauge_id not in GAUGES:
     print(f"ERROR: Unknown gauge ID '{gauge_id}'")
@@ -58,6 +108,15 @@ if gauge_id not in GAUGES:
 
 gauge_name = GAUGES[gauge_id]
 print(f"\nSelected: {gauge_name} ({gauge_id})")
+
+# Load gauge coordinates from metadata
+gauge_coords = load_gauge_coordinates(gauge_id)
+if gauge_coords:
+    gauge_lat, gauge_lon = gauge_coords
+    print(f"Coordinates: {gauge_lat:.4f}°N, {gauge_lon:.4f}°E")
+else:
+    print(f"ERROR: Could not load coordinates for gauge {gauge_id}")
+    exit(1)
 
 # ===============================================================================
 # STEP 2: LOAD DATA
@@ -81,6 +140,49 @@ water_levels = supplement_tide_gauge_data(gauge_id, water_levels, datum)
 upcoming_year = upcoming_winter_year(date.today())
 print(f"Data now run from {water_levels.index[0]} to {water_levels.index[-1]}")
 print(f"Last observation: {water_levels['waterlevel'].dropna().index[-1]}")
+
+# ===============================================================================
+# STEP 2b: OPTIONAL - DOWNLOAD NOAA STOFS FORECASTS
+# ===============================================================================
+
+stofs_result = None
+if DOWNLOAD_STOFS:
+    print("\n" + "-" * 70)
+    print("DOWNLOADING NOAA STOFS FORECASTS")
+    print("-" * 70)
+    
+    try:
+        stofs_result = download_stofs_forecasts(
+            gauge_id=gauge_id,
+            lat=gauge_lat,
+            lon=gauge_lon,
+            output_dir=STOFS_OUTPUT_DIR,
+            download_sscofs=STOFS_DOWNLOAD_SSCOFS,
+            download_stofs3d=STOFS_DOWNLOAD_STOFS3D,
+            source=STOFS_SOURCE,
+            verify_ssl=STOFS_VERIFY_SSL,
+        )
+        
+        if stofs_result["sscofs"]:
+            print(f"\n✓ SSCOFS forecast downloaded")
+            print(f"  Location: {stofs_result['sscofs']['point']['point_name']}")
+            print(f"  Forecast file: {stofs_result['sscofs']['combined_file']}")
+        else:
+            print(f"\n✗ SSCOFS forecast download failed")
+        
+        if stofs_result["stofs3d"]:
+            print(f"\n✓ STOFS-3D-Pacific forecast downloaded")
+            print(f"  Location: {stofs_result['stofs3d']['point']['point_name']}")
+            print(f"  Forecast file: {stofs_result['stofs3d']['combined_file']}")
+        else:
+            print(f"\n✗ STOFS-3D-Pacific forecast download failed")
+    
+    except Exception as e:
+        print(f"\n✗ Error downloading STOFS forecasts: {e}")
+        logging.error(f"STOFS download error: {e}")
+        stofs_result = None
+else:
+    print("\nSTOFS forecast download is disabled (DOWNLOAD_STOFS = False)")
 
 
 # ===============================================================================
@@ -227,5 +329,12 @@ print(f"  - {gauge_id}_king_tide_metrics_timeseries.png")
 print(f"  - {gauge_id}_king_tide_metrics.csv")
 print(f"  - {gauge_id}_upcoming_king_tides.png / .csv")
 print(f"  - {gauge_id}_gpd_fit.png")
+
+if DOWNLOAD_STOFS and stofs_result:
+    print("\nDownloaded STOFS Forecasts:")
+    if stofs_result["sscofs"]:
+        print(f"  ✓ SSCOFS: {stofs_result['sscofs']['combined_file']}")
+    if stofs_result["stofs3d"]:
+        print(f"  ✓ STOFS-3D-Pacific: {stofs_result['stofs3d']['combined_file']}")
 
 print("\n" + "=" * 70)

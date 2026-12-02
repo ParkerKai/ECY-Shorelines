@@ -13,8 +13,6 @@ import matplotlib.pyplot as plt
 from TideGaugeAnalysis_KingTidesExtreme import (
     KingTideDetector,
     ExtremeValueAnalyzer,
-    OUTPUT_DIR,
-    GAUGES,
 )
 from KingTides_Metrics import (
     KingTideMetricsExtractor,
@@ -26,6 +24,11 @@ from KingTides_Metrics import (
 # ===============================================================================
 # Configuration
 # ===============================================================================
+
+OUTPUT_DIR = Path(
+    r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Projects\Nowcasting\Figures"
+)
+GAUGES = {"9447130": "Seattle"}
 
 # Example gauge ID (Seattle)
 GAUGE_ID = "9447130"

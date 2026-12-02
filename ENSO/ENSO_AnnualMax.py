@@ -45,17 +45,19 @@ min_coverage = 0.5
 detrend_before_annual_max = True
 
 # ENSO years are labelled by the February year: Mar 1982-Feb 1983, etc.
-enso_peak_years = [1983, 1998, 2016]
+enso_peak_years = [1983, 1998, 2016,2026]
 enso_labels = {
     1983: "1982-1983",
     1998: "1997-1998",
     2016: "2015-2016",
+    2026: "2025-2026",
 }
+
 enso_colors = {
     1983: "#d55e00",
     1998: "#0072b2",
     2016: "#009e73",
-    2023: "#840E94",
+    2026: "#d62728",
 }
 
 # Units for the plot

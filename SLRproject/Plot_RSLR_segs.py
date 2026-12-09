@@ -33,7 +33,7 @@ else:
     except ImportError:
         print("truststore not installed (pip install truststore); basemap download may fail on SSL")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Lidar"))
-from SLRLoader import FT_TO_M, SLR_XLSX, load_slr_segments  # noqa: E402
+from SLRLoader import SLR_XLSX, load_slr_segments  # noqa: E402
 from CreateLayer_SLR import (  # noqa: E402
     DIR_MILLER, MILLER_SHEETS, PROB_EXCEED, load_RSLR_location, load_RSLR_table,
 )
@@ -114,7 +114,7 @@ def load_miller_series(segment_id):
     pts = gpd.GeoSeries(gpd.points_from_xy(*np.array([locations[f] for f in files]).T),
                         crs="EPSG:4326").to_crs("EPSG:26910")
     best = files[int(pts.distance(mid).argmin())]
-    tables = {rcp: load_RSLR_table(best, sheet, header_row=7).astype(float) / FT_TO_M
+    tables = {rcp: load_RSLR_table(best, sheet, header_row=7)    .astype(float)
               for rcp, sheet in MILLER_SHEETS.items()}
     return Path(best).stem, tables
 

@@ -29,6 +29,7 @@ from TideGauge_helpers import (
     extract_predicted_tides,
     calculate_ntr,
 )
+
 from TideGaugeAnalysis_KingTidesExtreme import (
     KingTideDetector,
     ExtremeValueAnalyzer,
@@ -100,7 +101,7 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # ===============================================================================
 
 # Download STOFS forecasts? (SSCOFS and STOFS3D water level predictions)
-DOWNLOAD_STOFS = True
+DOWNLOAD_STOFS = False
 
 # Output directory for forecast data (None uses NOAA default: D:\Data\WL_Forecast)
 STOFS_OUTPUT_DIR = Path(
@@ -120,8 +121,7 @@ STOFS_VERIFY_SSL = False  # Set to True if behind firewall without SSL issues
 # Define the period for detailed timeseries and boxplot analysis
 # Format: YYYY-MM-DD
 ANALYSIS_START_DATE = "2026-11-25"  # Start of analysis period
-ANALYSIS_END_DATE = "2026-12-01"    # End of analysis period
-
+ANALYSIS_END_DATE = "2026-11-30"    # End of analysis period
 
 # ===============================================================================
 # STEP 1: SELECT TIDE GAUGE

@@ -511,127 +511,6 @@ def add_uncertainty(crossings, uncertainty, fallback):
     return crossings
 
 
-def process_region(region, uncertainty, fallback, tiles, pool):
-    print(f"\n=== {region} ===")
-    region_geom = load_region_geometry(region)
-    bases, transects = load_transects(region)
-    print(
-        f"{len(transects)} transects, {bases['datum_z'].notna().sum()} bases with a "
-        f"{CROSSING_DATUM} level; shorezone {region_geom.area / 1e6:.1f} km2"
-    )
-
-    paths = shoreline_paths(region)
-    build_datum_surface(bases, region_geom.bounds, paths["datum_surface"])
-
-    flagged = set(uncertainty.index[uncertainty["flag_drop"]])
-    jobs = scan_jobs(
-        region, region_geom, tiles, transects, paths["datum_surface"], flagged
-    )
-    print(f"  {len(jobs)} scans intersect the shorezone")
-    if not jobs:
-        return
-
-    remove_gpkg(paths["positions_polylines"])
-    contours_all = []
-    frames = []
-    futures = {pool.submit(process_scan, job): job["scan"] for job in jobs}
-    for future in as_completed(futures):
-        scan = futures[future]
-        try:
-            result = future.result()
-        except Exception as exc:
-            print(f"  [{region}/{scan}] FAILED: {exc!r}")
-            continue
-        contours = result["contours"]
-        if contours is not None and len(contours):
-            contours_all.append(contours)
-        if result["crossings"] is not None and len(result["crossings"]):
-            frames.append(result["crossings"])
-    if not frames:
-        print("  no crossings, skipping")
-        return
-
-    crossings = add_uncertainty(
-        pd.concat(frames, ignore_index=True), uncertainty, fallback
-    )
-    crossings = crossings.sort_values(KEYS + ["scan"], ignore_index=True)
-    rates = change_rates(crossings)
-    rates["datum"] = CROSSING_DATUM
-
-    crossings.to_parquet(paths["crossings"], index=False)
-    rates.to_parquet(paths["rates"], index=False)
-    print(f"Wrote {paths['crossings']} and {paths['rates']}")
-
-    # Write contour polylines to GPKG (each scan as a separate layer)
-    # This was originally done during worker processing but SQLite locking caused issues
-    # when multiple workers tried to write simultaneously, so we batch write here instead
-    if contours_all:
-        remove_gpkg(paths["positions_polylines"])
-        first_write = True
-        for contours in contours_all:
-            if len(contours):
-                scan = contours["scan"].iloc[0]
-                pyogrio.write_dataframe(
-                    gpd.GeoDataFrame(contours, geometry="geometry", crs=OUTPUT_CRS),
-                    paths["positions_polylines"],
-                    layer=scan,
-                    driver="GPKG",
-                    append=not first_write,
-                )
-                first_write = False
-        print(f"Wrote {len(contours_all)} scan layers to {paths['positions_polylines']}")
-
-    remove_gpkg(paths["positions"])
-    first_write = True
-    for scan, c in crossings.groupby("scan"):
-        points = gpd.GeoDataFrame(
-            c.drop(columns=["x", "y"]),
-            geometry=gpd.points_from_xy(c["x"], c["y"]),
-            crs=OUTPUT_CRS,
-        )
-        pyogrio.write_dataframe(
-            points,
-            paths["positions"],
-            layer=scan,
-            driver="GPKG",
-            append=not first_write,
-        )
-        first_write = False
-    print(f"Wrote {crossings['scan'].nunique()} scan layers to {paths['positions']}")
-
-    # Write all contours to a single shapefile
-    if contours_all:
-        all_contours_gdf = gpd.GeoDataFrame(
-            pd.concat(contours_all, ignore_index=True),
-            geometry="geometry",
-            crs=OUTPUT_CRS,
-        )
-        paths["positions_polylines_shp"].unlink(missing_ok=True)
-        # Also delete associated shapefile files
-        for ext in [".shx", ".dbf", ".prj", ".cpg"]:
-            (paths["positions_polylines_shp"].parent / (paths["positions_polylines_shp"].stem + ext)).unlink(missing_ok=True)
-        pyogrio.write_dataframe(
-            all_contours_gdf,
-            str(paths["positions_polylines_shp"]),
-            driver="ESRI Shapefile",
-            dataset_options={"OVERWRITE": "YES"},
-        )
-        print(f"Wrote {len(all_contours_gdf)} contour polylines to {paths['positions_polylines_shp']}")
-
-    out = bases.drop(columns="datum_z").merge(rates, on=KEYS, how="inner")
-    out.insert(0, "region", region)
-    out_path = OUT_ROOT / region / OUT_NAME
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    layer = f"shoreline_change_{CROSSING_DATUM}"
-    pyogrio.write_dataframe(
-        out, out_path, layer=layer, driver="GPKG", dataset_options={"OVERWRITE": "YES"}
-    )
-    counts = out["change"].value_counts().to_dict()
-    print(f"Wrote {len(out)} transects ({counts}) to {out_path} [{layer}]")
-
-    write_change_polylines(out, OUT_ROOT / region)
-
-
 def load_tiles():
     tiles = pyogrio.read_dataframe(
         INDEX_GPKG,
@@ -651,6 +530,125 @@ if __name__ == "__main__":
     with ProcessPoolExecutor(max_workers=N_WORKERS) as pool:
         for region in REGIONS:
             try:
-                process_region(region, uncertainty, fallback, tiles, pool)
+
+                print(f"\n=== {region} ===")
+                region_geom = load_region_geometry(region)
+                bases, transects = load_transects(region)
+                print(
+                    f"{len(transects)} transects, {bases['datum_z'].notna().sum()} bases with a "
+                    f"{CROSSING_DATUM} level; shorezone {region_geom.area / 1e6:.1f} km2"
+                )
+
+                paths = shoreline_paths(region)
+                build_datum_surface(bases, region_geom.bounds, paths["datum_surface"])
+
+                flagged = set(uncertainty.index[uncertainty["flag_drop"]])
+                jobs = scan_jobs(
+                    region, region_geom, tiles, transects, paths["datum_surface"], flagged
+                )
+                print(f"  {len(jobs)} scans intersect the shorezone")
+                if not jobs:
+                    continue
+
+                remove_gpkg(paths["positions_polylines"])
+                contours_all = []
+                frames = []
+                futures = {pool.submit(process_scan, job): job["scan"] for job in jobs}
+                for future in as_completed(futures):
+                    scan = futures[future]
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        print(f"  [{region}/{scan}] FAILED: {exc!r}")
+                        continue
+                    contours = result["contours"]
+                    if contours is not None and len(contours):
+                        contours_all.append(contours)
+                    if result["crossings"] is not None and len(result["crossings"]):
+                        frames.append(result["crossings"])
+                if not frames:
+                    print("  no crossings, skipping")
+                    continue
+
+                crossings = add_uncertainty(
+                    pd.concat(frames, ignore_index=True), uncertainty, fallback
+                )
+                crossings = crossings.sort_values(KEYS + ["scan"], ignore_index=True)
+                rates = change_rates(crossings)
+                rates["datum"] = CROSSING_DATUM
+
+                crossings.to_parquet(paths["crossings"], index=False)
+                rates.to_parquet(paths["rates"], index=False)
+                print(f"Wrote {paths['crossings']} and {paths['rates']}")
+
+                # Write contour polylines to GPKG (each scan as a separate layer)
+                # This was originally done during worker processing but SQLite locking caused issues
+                # when multiple workers tried to write simultaneously, so we batch write here instead
+                if contours_all:
+                    remove_gpkg(paths["positions_polylines"])
+                    first_write = True
+                    for contours in contours_all:
+                        if len(contours):
+                            scan = contours["scan"].iloc[0]
+                            pyogrio.write_dataframe(
+                                gpd.GeoDataFrame(contours, geometry="geometry", crs=OUTPUT_CRS),
+                                paths["positions_polylines"],
+                                layer=scan,
+                                driver="GPKG",
+                                append=not first_write,
+                            )
+                            first_write = False
+                    print(f"Wrote {len(contours_all)} scan layers to {paths['positions_polylines']}")
+
+                remove_gpkg(paths["positions"])
+                first_write = True
+                for scan, c in crossings.groupby("scan"):
+                    points = gpd.GeoDataFrame(
+                        c.drop(columns=["x", "y"]),
+                        geometry=gpd.points_from_xy(c["x"], c["y"]),
+                        crs=OUTPUT_CRS,
+                    )
+                    pyogrio.write_dataframe(
+                        points,
+                        paths["positions"],
+                        layer=scan,
+                        driver="GPKG",
+                        append=not first_write,
+                    )
+                    first_write = False
+                print(f"Wrote {crossings['scan'].nunique()} scan layers to {paths['positions']}")
+
+                # Write all contours to a single shapefile
+                if contours_all:
+                    all_contours_gdf = gpd.GeoDataFrame(
+                        pd.concat(contours_all, ignore_index=True),
+                        geometry="geometry",
+                        crs=OUTPUT_CRS,
+                    )
+                    paths["positions_polylines_shp"].unlink(missing_ok=True)
+                    # Also delete associated shapefile files
+                    for ext in [".shx", ".dbf", ".prj", ".cpg"]:
+                        (paths["positions_polylines_shp"].parent / (paths["positions_polylines_shp"].stem + ext)).unlink(missing_ok=True)
+                    pyogrio.write_dataframe(
+                        all_contours_gdf,
+                        str(paths["positions_polylines_shp"]),
+                        driver="ESRI Shapefile",
+                        dataset_options={"OVERWRITE": "YES"},
+                    )
+                    print(f"Wrote {len(all_contours_gdf)} contour polylines to {paths['positions_polylines_shp']}")
+
+                out = bases.drop(columns="datum_z").merge(rates, on=KEYS, how="inner")
+                out.insert(0, "region", region)
+                out_path = OUT_ROOT / region / OUT_NAME
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                layer = f"shoreline_change_{CROSSING_DATUM}"
+                pyogrio.write_dataframe(
+                    out, out_path, layer=layer, driver="GPKG", dataset_options={"OVERWRITE": "YES"}
+                )
+                counts = out["change"].value_counts().to_dict()
+                print(f"Wrote {len(out)} transects ({counts}) to {out_path} [{layer}]")
+
+                write_change_polylines(out, OUT_ROOT / region)
+
             except Exception as exc:
                 print(f"=== {region} FAILED: {exc!r}")

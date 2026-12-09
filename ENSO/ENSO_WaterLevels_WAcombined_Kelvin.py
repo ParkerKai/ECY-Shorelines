@@ -785,7 +785,7 @@ for gname, gs in group_series.items():
 
     ax_difference.axhline(0, color="0.2", lw=0.9)
     ax_difference.set_ylabel(f"El Ni\u00f1o \u2212 seasonal cycle ({units})")
-    ax_difference.set_xlabel("Month (March \u2192 March)")
+    ax_difference.set_xlabel("Month (Midpoints, March \u2192 March)")
     ax_difference.set_title("Mean monthly departure from seasonal cycle")
     ax_difference.set_xticks(x)
     ax_difference.set_xticklabels(month_labels)

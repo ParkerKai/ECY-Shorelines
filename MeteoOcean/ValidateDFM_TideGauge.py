@@ -31,7 +31,7 @@ from glob import glob
 # ===============================================================================
 # Directory where the DFM data resides
 # dir_in = r'D:\DFM'
-dir_in_model = r"Y:\PS_Cosmos\02_models\DFM_Regional"
+dir_in_model = r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\WaterLevels"
 dir_in_TG = r"Y:\PS_Cosmos\01_data\WaterLevels\TideGauge"
 dir_out = r"Y:\PS_Cosmos\Figures\DFM\validation"
 
@@ -137,6 +137,8 @@ def Read_TG_Mat(dir_in_TG, gauge_ID):
 # ===============================================================================
 # %% Read in the Tide Gauge data
 # ===============================================================================
+
+
 ds_gauge = []
 for cnt, gauge_ID in enumerate(Gauges):
     ds = Read_TG_Mat(dir_in_TG, gauge_ID)
@@ -213,7 +215,7 @@ for cnt, gauge_ID in enumerate(Gauges):
 # ===============================================================================
 # %% Read in the Model Data
 # ===============================================================================
-
+asdf
 # Load the data
 
 files = glob(

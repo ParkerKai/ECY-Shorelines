@@ -1,0 +1,24 @@
+island: loading Reanalysis_and_Projected_CoSMoSwaterlevels_island.nc
+island: 320/324 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_island.parquet
+jefferson: loading Reanalysis_and_Projected_CoSMoSwaterlevels_jefferson.nc
+jefferson: 234/234 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_jefferson.parquet
+king: loading Reanalysis_and_Projected_CoSMoSwaterlevels_king.nc
+king: 161/162 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_king.parquet
+kitsap: loading Reanalysis_and_Projected_CoSMoSwaterlevels_kitsap.nc
+kitsap: 308/308 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_kitsap.parquet
+mason: loading Reanalysis_and_Projected_CoSMoSwaterlevels_mason.nc
+mason: 257/260 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_mason.parquet
+pierce: loading Reanalysis_and_Projected_CoSMoSwaterlevels_pierce.nc
+pierce: 276/276 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_pierce.parquet
+sanjuan: loading Reanalysis_and_Projected_CoSMoSwaterlevels_sanjuan.nc
+sanjuan: 391/396 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_sanjuan.parquet
+skagit: loading Reanalysis_and_Projected_CoSMoSwaterlevels_skagit.nc
+skagit: 245/251 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_skagit.parquet
+snohomish: loading Reanalysis_and_Projected_CoSMoSwaterlevels_snohomish.nc
+snohomish: 122/123 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_snohomish.parquet
+thurston: loading Reanalysis_and_Projected_CoSMoSwaterlevels_thurston.nc
+thurston: 115/115 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_thurston.parquet
+whatcom: loading Reanalysis_and_Projected_CoSMoSwaterlevels_whatcom.nc
+whatcom: 217/224 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_whatcom.parquet
+OutOfCounty: loading Reanalysis_and_Projected_CoSMoSwaterlevels_OutOfCounty.nc
+OutOfCounty: 109/109 stations OK -> C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\WLs\Cosmos_TidalDatums\CosmosTidalDatums_OutOfCounty.parquet

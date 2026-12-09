@@ -98,9 +98,18 @@ def find_datum_crs_codes() -> dict[str, list[str]]:
             if re.search(rf"\b{datum}\b", name):
                 candidates[datum].append((info, name))
 
+    # proj.db holds several NWL datum releases (3.7.0, 4.0.0, 4.7.0); use only the newest.
+    def release(name: str) -> tuple[int, ...]:
+        m = re.search(r"NWLDATUM_(\d+)\.(\d+)\.(\d+)", name)
+        return tuple(int(g) for g in m.groups()) if m else (0, 0, 0)
+
     # Prefer height (up) CRSs over depth variants; z=0 gives the same answer either way.
     codes = {}
     for datum, matches in candidates.items():
+        if matches:
+            newest = max(release(m[1]) for m in matches)
+            matches = [m for m in matches if release(m[1]) == newest]
+            print(f"{datum}: using NWL datum release {'.'.join(map(str, newest))}")
         matches.sort(key=lambda m: ("DEPTH" in m[1], m[0].code))
         codes[datum] = [f"{m[0].auth_name}:{m[0].code}" for m in matches]
         if codes[datum]:

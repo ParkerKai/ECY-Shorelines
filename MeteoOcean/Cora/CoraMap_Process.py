@@ -15,8 +15,9 @@ Per node
     and direction are sampled at each node's declustered events.
 
 Outputs (OUTPUT_FOLDER)
-    CoraMap_Stats.nc            statistics + POT threshold + return levels per node
-    CoraMap_Extremes_Events.nc  Hs/Tp/direction at declustered events (station x event)
+    CoraMap_Stats.nc            statistics + POT threshold + return levels per node with lat/lon coordinates
+    CoraMap_Extremes_Events.nc  Hs/Tp/direction at declustered events (station x event) with lat/lon coordinates
+    CoraMap_Extremes.nc         return levels and thresholds with lat/lon coordinates
 
 Run from the CloudProcess conda environment:
     python CoraMap_Process.py
@@ -42,21 +43,22 @@ import xarray as xr
 import zarr
 from dask import compute as dask_compute
 from dask.distributed import Client, LocalCluster
+from scipy import stats as scipy_stats
 
-sys.path.insert(0, r"C:\Users\kaip461\GitHub\Kai_Python\General_Functions")
+sys.path.insert(0, r"C:\Users\kaip461\github\Kai_Python\General_Functions")
 from POT_Extremes_XR import compute_return_intervals_forwardstop_map  # noqa: E402
 
 # --- Configuration ---------------------------------------------------------
 
-OUTPUT_FOLDER = Path(r"D:\Data\Waves\CoraMap")
+OUTPUT_FOLDER = Path(r"D:\CoraMap")
 BATCH_FOLDER = OUTPUT_FOLDER / "batches"
 
-REGION = (-124.85, -122.05, 46.98, 49.38)  # lon_min, lon_max, lat_min, lat_max
+REGION = (-124.9, -122.0, 46.0, 49.2)  # lon_min, lon_max, lat_min, lat_max (full Washington region from CoraMap_Plot.py)
 THIN_DEG = 0.01  # keep one node per THIN_DEG x THIN_DEG cell
 BATCH_NODE_SPAN = (
     400  # node-index span per batch (zarr chunks are 200 nodes x 35064 hours)
 )
-N_WORKERS = 8  # parallel S3 downloads and Dask POT workers
+N_WORKERS = 20  # parallel S3 downloads and Dask POT workers
 PREFETCH = 4  # batches downloaded ahead of processing (~0.5 GB each); bounds RAM use
 
 # output name -> (CORA product, variable)
@@ -136,20 +138,49 @@ def download(datasets, nodes):
 # --- Statistics ------------------------------------------------------------
 
 
-def _wrap180(angle):
-    return (angle + 180.0) % 360.0 - 180.0
-
-
 def circular_stats(direction):
-    """Circular statistics of directions in degrees along axis 0 (time, station)."""
+    """Circular statistics of directions in degrees along axis 0 (time, station).
+    
+    Uses scipy.stats for circular mean and standard deviation, with custom
+    quantile handling for circular data.
+    """
+    # Convert to radians for scipy functions
     rad = np.deg2rad(direction.astype("float64"))
-    s = np.nanmean(np.sin(rad), axis=0)
-    c = np.nanmean(np.cos(rad), axis=0)
-    mean = np.rad2deg(np.arctan2(s, c)) % 360.0
-    r = np.hypot(s, c)
-    std = np.rad2deg(np.sqrt(-2.0 * np.log(np.clip(r, 1e-12, 1.0))))
-    offset = _wrap180(direction - mean[None, :])
+    
+    # scipy.stats.circmean computes mean direction
+    # high=360 to wrap at 360 degrees, reduce=True to handle NaN correctly
+    mean = np.empty(direction.shape[1], dtype="float64")
+    r = np.empty(direction.shape[1], dtype="float64")
+    std = np.empty(direction.shape[1], dtype="float64")
+    
+    for i in range(direction.shape[1]):
+        col = rad[:, i]
+        valid = ~np.isnan(col)
+        if valid.sum() > 0:
+            # scipy.stats.circmean returns mean in radians
+            mean[i] = np.rad2deg(scipy_stats.circmean(col[valid], high=2*np.pi, low=0))
+            # scipy.stats.circstd returns std in radians
+            std[i] = np.rad2deg(scipy_stats.circstd(col[valid], high=2*np.pi, low=0))
+            # Resultant vector length (R) from scipy
+            s = np.nanmean(np.sin(col))
+            c = np.nanmean(np.cos(col))
+            r[i] = np.hypot(s, c)
+        else:
+            mean[i] = np.nan
+            std[i] = np.nan
+            r[i] = np.nan
+    
+    # Ensure mean is in [0, 360) range
+    mean = mean % 360.0
+    
+    # Compute quantiles as offsets from circular mean
+    offset = np.empty_like(direction, dtype="float64")
+    for i in range(direction.shape[1]):
+        offset_val = (direction[:, i] - mean[i] + 180.0) % 360.0 - 180.0
+        offset[:, i] = offset_val
+    
     q25, q50, q75 = np.nanquantile(offset, [0.25, 0.5, 0.75], axis=0)
+    
     return {
         "Dir_mean": mean,
         "Dir_std": std,
@@ -225,7 +256,7 @@ def run_pot(data, time, nodes):
         pct_low=97.5,
         pct_high=99.95,
         exceed_per_year_min=1,
-        exceed_per_year_max=10,
+        exceed_per_year_max=5,
         return_extremes=True,
     )
     results, extreme_indices = dask_compute(results, extreme_indices)
@@ -259,8 +290,11 @@ def process_batch(i, nodes, data, time, ds0):
     for k, v in stats.items():
         out[k] = ("station", v.astype("float32"))
     out = out.assign_coords(station=nodes)
-    out["lon"] = ("station", ds0["x"].values[nodes])
-    out["lat"] = ("station", ds0["y"].values[nodes])
+    # Add lon and lat as coordinates so they're properly indexed by station
+    out = out.assign_coords(
+        lon=("station", ds0["x"].values[nodes].astype("float32")),
+        lat=("station", ds0["y"].values[nodes].astype("float32")),
+    )
     netcdf_safe(out).to_netcdf(BATCH_FOLDER / f"batch_{i:04d}_stats.nc")
     netcdf_safe(events).to_netcdf(BATCH_FOLDER / f"batch_{i:04d}_events.nc")
 
@@ -271,7 +305,7 @@ def merge_batches(attrs):
     stats = xr.concat([xr.load_dataset(f) for f in stats_files], dim="station")
     stats.attrs.update(attrs)
     stats.attrs["direction_convention"] = (
-        "CORA swan_DIR: direction waves travel toward, degrees clockwise from north; "
+        "CORA swan_DIR: direction from which waves come (meteorological convention), degrees clockwise from north; "
         "Dir_* variables use circular statistics"
     )
     stats.to_netcdf(OUTPUT_FOLDER / "CoraMap_Stats.nc")
@@ -289,7 +323,18 @@ def merge_batches(attrs):
         OUTPUT_FOLDER / "CoraMap_Extremes_Events.nc",
         encoding={v: {"zlib": True, "complevel": 4} for v in events.data_vars},
     )
-    print(f"Wrote {OUTPUT_FOLDER / 'CoraMap_Stats.nc'} and CoraMap_Extremes_Events.nc")
+    
+    # Create CoraMap_Extremes.nc with return levels and coordinates
+    # Extract return level variables and coordinates from stats
+    return_level_vars = [v for v in stats.data_vars if v.startswith("return_level")]
+    threshold_vars = [v for v in stats.data_vars if v.startswith("pot_threshold")]
+    extremes = stats[return_level_vars + threshold_vars + ["lon", "lat"]].copy()
+    extremes.attrs.update(attrs)
+    extremes.attrs["description"] = "CORA-PAC wave return levels, thresholds, and extremes"
+    extremes.attrs["variables"] = "Return levels for specified return periods from GPD fitting and empirical methods"
+    extremes.to_netcdf(OUTPUT_FOLDER / "CoraMap_Extremes.nc")
+    
+    print(f"Wrote {OUTPUT_FOLDER / 'CoraMap_Stats.nc'}, CoraMap_Extremes_Events.nc, and CoraMap_Extremes.nc")
 
 
 def main():

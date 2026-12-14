@@ -107,8 +107,8 @@ def find_barriers_and_export(
           building layer found within `config.behind_barrier_search_m` landward
           of the hit along the transect (None if nothing found)
         * shoreline_barrier_distance_lines (short segments along shoreline between bases, with mean hit dists)
-        * transects_hits (origin->hit lines)
-        * transects_all (re-export for convenience / QA)
+        * transects_BarrierHits (origin->hit lines)
+        * transects_barriers (transects_template + crosses_shoreline / has_barrier_hit)
     - Export everything as ONE GeoPackage (e.g., `<out_dir>/barriers_hard.gpkg`)
     """
     shoreline_gdf = county_layers.get("shoreline")
@@ -351,6 +351,12 @@ def find_barriers_and_export(
     transects_all["has_barrier_hit"] = [
         bool(barrier_hit_flags.get(i, False)) for i in transects_all.index
     ]
+    transects_template = transect_layers.get("transects_template")
+    if transects_template is None:
+        transects_template = transects_all[["path_id", "sample_id", "geometry"]]
+    transects_barriers = transects_template.copy()
+    transects_barriers["crosses_shoreline"] = transects_all["crosses_shoreline"].to_numpy()
+    transects_barriers["has_barrier_hit"] = transects_all["has_barrier_hit"].to_numpy()
 
     # -----------------------------
     # Shoreline lines: exactly one segment per transect sample, centred on its
@@ -438,15 +444,15 @@ def find_barriers_and_export(
         "shoreline_barrier_distance_lines",
         mode="a",
     )
-    safe_write_gpkg(transects_hits, out_gpkg, "transects_hits", mode="a")
-    # Include transects_all for completeness
-    safe_write_gpkg(transects_all, out_gpkg, "transects_all", mode="a")
+    safe_write_gpkg(transects_hits, out_gpkg, "transects_BarrierHits", mode="a")
+    safe_write_gpkg(transects_barriers, out_gpkg, "transects_barriers", mode="a")
 
     logger.info(f"Part 3 complete: {out_gpkg}")
 
     return {
         "barrier_hits": barrier_hits,
         "shoreline_barrier_distance_lines": shoreline_barrier_distance_lines,
-        "transects_hits": transects_hits,
-        "transects_all": transects_all,
+        "transects_BarrierHits": transects_hits,
+        "transects_barriers": transects_barriers,
+        "transects_template": transects_template,
     }

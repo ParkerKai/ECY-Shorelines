@@ -46,7 +46,7 @@ from shapely import STRtree, points
 # vyperdatum enables PROJ CDN fetching, which fails here; use only the local grids.
 pyproj.network.set_network_enabled(False)
 
-COUNTY_ROOT = Path(r"N:\SEA\Kai\Data\BarriersToMigration\counties_v4")
+COUNTY_ROOT = Path(r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\BarriersToMigration\CountyData")
 TRANSECT_GPKG_NAME = "transects.gpkg"
 TRANSECT_LAYER = "transect_bases"
 TRANSECT_LINES_LAYER = "transects_all"

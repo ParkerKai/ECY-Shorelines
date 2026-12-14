@@ -41,9 +41,9 @@ DATUM_DIR = r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agen
 # Set a step to False to skip it. Skipped steps load their previous outputs from
 # the county output folder, so each enabled step needs the earlier steps to have
 # been run at least once.
-Run_step1_trim = False
-Run_step2_transects = False
-Run_step3_barriers = False
+Run_step1_trim = True
+Run_step2_transects = True
+Run_step3_barriers = True
 Run_step4_hazards = True
 Run_step5_habitats = True
 Run_step6_squeeze = True

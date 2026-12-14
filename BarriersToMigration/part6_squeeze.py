@@ -185,6 +185,36 @@ def _read_datums(datum_gpkg: str) -> pd.DataFrame | None:
     return df.drop_duplicates(KEYS)
 
 
+def _read_rslr_and_barriers(
+    out_dir: str, hits: pd.DataFrame
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    """RSLR (m) per RSLR_<year> column and first-barrier distance (m), aligned to hits.
+
+    RSLR comes from transects_hazards in barriers_hazards.gpkg (feet); the barrier
+    distance from barrier_hits in barriers_hard.gpkg (inf where a transect has no hit).
+    """
+    keys = pd.MultiIndex.from_frame(hits[KEYS])
+    rslr: dict[str, np.ndarray] = {}
+    path = os.path.join(out_dir, "barriers_hazards.gpkg")
+    if os.path.exists(path):
+        haz = gpd.read_file(path, layer="transects_hazards", ignore_geometry=True)
+        haz = haz.drop_duplicates(KEYS).set_index(KEYS)
+        for col in (c for c in haz.columns if re.fullmatch(r"RSLR_\d{4}", c)):
+            rslr[col] = haz[col].reindex(keys).to_numpy(float) * FT_TO_M
+    else:
+        logger.warning("Part 6: %s not found; no sea-level-rise scenarios.", path)
+
+    dist = np.full(len(hits), np.inf)
+    path = os.path.join(out_dir, "barriers_hard.gpkg")
+    if os.path.exists(path):
+        bh = gpd.read_file(path, layer="barrier_hits", ignore_geometry=True)
+        first = bh.groupby(KEYS)["dist_m"].min()
+        dist = first.reindex(keys).fillna(np.inf).to_numpy(float)
+    else:
+        logger.warning("Part 6: %s not found; transects not limited by barriers.", path)
+    return rslr, dist
+
+
 def compute_squeeze_and_export(
     transect_layers: dict[str, gpd.GeoDataFrame],
     config: BarrierConfig,
@@ -200,7 +230,8 @@ def compute_squeeze_and_export(
 
     Each layer is the transects_template (keys + geometry) for the selected
     transects, plus the columns used in the habitat's rule query.
-    The attribute is the length (m) of the full transect whose DEM elevation lies
+    The attribute is the length (m) of the transect, seaward of the first barrier
+    hit, whose DEM elevation lies
     within the habitat's range relative to the transect's local tidal datum.
     """
     dem_path = dem_path or os.path.join(DEM_DIR, f"{county_name}_dem.tif")
@@ -269,18 +300,33 @@ def compute_squeeze_and_export(
         src.close()
 
     out_gpkg = os.path.join(out_dir, out_name)
+    rslr_m, barrier_dist = _read_rslr_and_barriers(out_dir, hits)
     results: dict[str, gpd.GeoDataFrame] = {}
     first = True
     for n, sel in selections.items():
         rule = rules[n]
+        habitat_name = _layer_name(rule["habitat"])
         datum_vals = hits.loc[sel, f"{rule['datum']}_navd88_m"].to_numpy(float)
-        squeeze = np.full(len(sel), np.nan)
-        for k, (i, d) in enumerate(zip(sel.to_numpy(), datum_vals)):
-            z = profiles[i]
-            if np.isnan(d) or not np.isfinite(z).any():
+        # Scenario name -> sea-level rise (m) added to the datum; "" is present day.
+        scenarios = {"": np.zeros(len(sel))}
+        scenarios.update({f"_{c}": v[sel.to_numpy()] for c, v in rslr_m.items()})
+        avail = {s: np.full(len(sel), np.nan) for s in scenarios}
+        blocked = {s: np.zeros(len(sel), dtype=int) for s in scenarios}
+        for k, i in enumerate(sel.to_numpy()):
+            z, length = profiles[i], lengths[i]
+            if not np.isfinite(z).any():
                 continue
-            inside = (z >= d + rule["min_m"]) & (z <= d + rule["max_m"])
-            squeeze[k] = inside.sum() * lengths[i] / len(z)
+            # Samples sit at (j + 0.5)/n along a seaward -> origin -> landward line;
+            # the origin is at mid-length, so the barrier is at length/2 + its distance.
+            pos = (np.arange(len(z)) + 0.5) / len(z) * length
+            seaward = pos <= length / 2 + barrier_dist[i]
+            for s, rise in scenarios.items():
+                d = datum_vals[k] + rise[k]
+                if np.isnan(d):
+                    continue
+                inside = (z >= d + rule["min_m"]) & (z <= d + rule["max_m"])
+                avail[s][k] = (inside & seaward).sum() * length / len(z)
+                blocked[s][k] = int((inside & ~seaward).any())
 
         rule_cols = [
             c for c in _rule_columns(rule["query"], hits.columns) if c not in KEYS
@@ -290,11 +336,16 @@ def compute_squeeze_and_export(
             geometry="geometry",
             crs=hits.crs,
         )
-        out[f"{_layer_name(rule['habitat'])}_available_m"] = squeeze
+        for s in scenarios:
+            out[f"{habitat_name}_available_m{s}"] = avail[s]
+        for s in scenarios:
+            out[f"barrier_limited{s}"] = blocked[s]
+        out["barrier_dist_m"] = barrier_dist[sel.to_numpy()]
         out["squeeze_datum"] = rule["datum"]
         out["depth_min_m"] = rule["min_m"]
         out["depth_max_m"] = rule["max_m"]
-        layer = _layer_name(rule["habitat"])
+        layer = habitat_name
+        squeeze = avail[""]
         safe_write_gpkg(out, out_gpkg, layer, mode="w" if first else "a")
         first = False
         results[layer] = out

@@ -572,14 +572,22 @@ def generate_transects(
         crs=config.target_crs,
     )
 
+    # Minimal template (keys + geometry) used as the base of all downstream outputs
+    transects_template = transects_all[["path_id", "sample_id", "geometry"]].copy()
+
     # Export
     out_gpkg = os.path.join(out_dir, "transects.gpkg")
     safe_write_gpkg(transects_all, out_gpkg, "transects_all", mode="w")
     safe_write_gpkg(transect_bases, out_gpkg, "transect_bases", mode="a")
+    safe_write_gpkg(transects_template, out_gpkg, "transects_template", mode="a")
 
     logger.info(f"Part 2 complete: {out_gpkg}")
     if dem_vrt:
         dem_vrt.close()
     if src:
         src.close()
-    return {"transects_all": transects_all, "transect_bases": transect_bases}
+    return {
+        "transects_all": transects_all,
+        "transect_bases": transect_bases,
+        "transects_template": transects_template,
+    }

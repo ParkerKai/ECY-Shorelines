@@ -9,7 +9,7 @@ Outputs:
 - `barrier_hits` (points at hit locations)
 - `shoreline_barrier_distance_lines` (shoreline segments with the nearest
     transect hit distance)
-- `transects_hits` and `transects_all` (QA layers)
+- `transects_BarrierHits` and `transects_barriers` (QA layers)
 
 Author: Kai Parker (WA Dept. of Ecology)
 Date: 2026-08-05
@@ -21,6 +21,8 @@ Date: 2026-08-05
 import logging
 import os
 
+import geopandas as gpd
+
 from config import BarrierConfig, LayerSpec
 from helpers import layer_spec_exists
 from part1_trim import trim_and_export
@@ -28,6 +30,23 @@ from part2_transects import generate_transects
 from part3_barriers import find_barriers_and_export
 from part4_hazards import flag_hazard_hits_and_export
 from part5_habitats import discover_wetland_layers, tag_habitat_intersections_and_export
+from part6_squeeze import compute_squeeze_and_export
+
+# Per-county transects.gpkg holding the tidal datum layer (TransectTidalDatums.py)
+DATUM_DIR = r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Data\Counties"
+
+# ---------------------------
+# Run steps
+# ---------------------------
+# Set a step to False to skip it. Skipped steps load their previous outputs from
+# the county output folder, so each enabled step needs the earlier steps to have
+# been run at least once.
+Run_step1_trim = True
+Run_step2_transects = True
+Run_step3_barriers = True
+Run_step4_hazards = True
+Run_step5_habitats = True
+Run_step6_squeeze = True
 
 # ---------------------------
 # User configuration
@@ -68,6 +87,19 @@ cfg = BarrierConfig(
     elev_consistency_dists_m=(30, 60, 120),
     elev_consistency_delta_m=0.25,
 )
+
+def _load_layers(
+    out_dir: str, gpkg_name: str, layers: list[str] | None = None
+) -> dict[str, gpd.GeoDataFrame]:
+    """Read previously exported layers (all, or the named ones) from a county GeoPackage."""
+    path = os.path.join(out_dir, gpkg_name)
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"{path} not found; run the step that creates it first."
+        )
+    names = layers or gpd.list_layers(path)["name"].astype(str).tolist()
+    return {n: gpd.read_file(path, layer=n) for n in names}
+
 
 for county in county_list:
     print(f"Processing county: {county}")
@@ -135,35 +167,49 @@ for county in county_list:
 
     """Run all three processing stages (trim/export, transect generation, barrier finding) for the configured county."""
     os.makedirs(out_dir, exist_ok=True)
-    county_layers = trim_and_export(
-        county_name_lower=county,
-        shoreline_path=r"N:\SEA\Kai\Data\Shorelines\Outer_ShorelineMerged_WA_simp.shp",
-        county_bounds_path=r"N:\SEA\Kai\Data\BarriersToMigration\CountyBounds.shp",
-        asset_layers=ASSET_LAYERS,
-        target_crs=TARGET_CRS,
-        out_dir=out_dir,
-        barrier_config=cfg,
-        water_path=r"D:\Data\GIS_general\VisibleSurfaceWater_OpenWater.shp",
-    )
+    if Run_step1_trim:
+        county_layers = trim_and_export(
+            county_name_lower=county,
+            shoreline_path=r"N:\SEA\Kai\Data\Shorelines\Outer_ShorelineMerged_WA_simp.shp",
+            county_bounds_path=r"N:\SEA\Kai\Data\BarriersToMigration\CountyBounds.shp",
+            asset_layers=ASSET_LAYERS,
+            target_crs=TARGET_CRS,
+            out_dir=out_dir,
+            barrier_config=cfg,
+            water_path=r"D:\Data\GIS_general\VisibleSurfaceWater_OpenWater.shp",
+        )
+    elif Run_step2_transects or Run_step3_barriers:
+        county_layers = _load_layers(out_dir, "county_data.gpkg")
 
-    transects = generate_transects(
-        county_layers=county_layers,
-        config=cfg,
-        dem_path=os.path.join(r"N:\SEA\Kai\Data\DEM\DEM_ByCounty", f"{county}_dem"),
-        dem_source_crs="EPSG:2927",
-        out_dir=out_dir,
-        county_name=county,
-        asset_layers=ASSET_LAYERS,
-    )
+    if Run_step2_transects:
+        transects = generate_transects(
+            county_layers=county_layers,
+            config=cfg,
+            dem_path=os.path.join(r"N:\SEA\Kai\Data\DEM\DEM_ByCounty", f"{county}_dem"),
+            dem_source_crs="EPSG:2927",
+            out_dir=out_dir,
+            county_name=county,
+            asset_layers=ASSET_LAYERS,
+        )
+    elif Run_step3_barriers:
+        transects = _load_layers(
+            out_dir, "transects.gpkg", ["transects_all", "transect_bases", "transects_template"]
+        )
 
-    barriers = find_barriers_and_export(
-        county_layers=county_layers,
-        transect_layers=transects,
-        config=cfg,
-        out_dir=out_dir,
-        county_name=county,
-        asset_layers=ASSET_LAYERS,
-    )
+    if Run_step3_barriers:
+        barriers = find_barriers_and_export(
+            county_layers=county_layers,
+            transect_layers=transects,
+            config=cfg,
+            out_dir=out_dir,
+            county_name=county,
+            asset_layers=ASSET_LAYERS,
+        )
+    elif Run_step4_hazards or Run_step5_habitats:
+        barriers = _load_layers(out_dir, "barriers_hard.gpkg", ["barrier_hits"])
+        barriers.update(
+            _load_layers(out_dir, "transects.gpkg", ["transects_template"])
+        )
 
     # ---------------------------
     # Hazard layers (Part 4)
@@ -174,24 +220,29 @@ for county in county_list:
         f"CoSMoS-PS_flood_extent_projections_1-year_storm_{county.capitalize()}",
     )
     HAZARD_LAYERS: dict[str, LayerSpec] = {
-        "SLR050": LayerSpec(
+        "2050": LayerSpec(
             path=os.path.join(
-                flood_dir, f"{county.capitalize()}_fldPoly_slr050_rp001.shp"
+                flood_dir, f"{county.capitalize()}_fldPoly_slr025_rp001.shp"
+            ),
+            kind="polygon",
+        ),
+        "2100": LayerSpec(
+            path=os.path.join(
+                flood_dir, f"{county.capitalize()}_fldPoly_slr100_rp001.shp"
             ),
             kind="polygon",
         ),
     }
 
-    missing = [
-        name for name, spec in HAZARD_LAYERS.items() if not os.path.exists(spec.path)
-    ]
-    tagged_transects = barriers
-    if missing:
-        logging.getLogger("barriers_to_migration").warning(
-            "%s: skipping Part 4; hazard layer(s) not found: %s",
-            county,
-            ", ".join(missing),
-        )
+    # Missing hazard layers are skipped inside Part 4 (RSLR is still added).
+    tagged_transects = barriers if (Run_step3_barriers or Run_step4_hazards or Run_step5_habitats) else None
+    if not Run_step4_hazards:
+        if Run_step5_habitats and os.path.exists(
+            os.path.join(out_dir, "barriers_hazards.gpkg")
+        ):
+            tagged_transects = _load_layers(
+                out_dir, "transects.gpkg", ["transects_template"]
+            )
     else:
         tagged_transects = flag_hazard_hits_and_export(
             barrier_layers=barriers,
@@ -297,19 +348,35 @@ for county in county_list:
     missing = [
         n for n, s in HABITAT_LAYERS.items() if not layer_spec_exists(s.path, s.layer)
     ]
-    if missing:
-        logging.getLogger("barriers_to_migration").warning(
-            "%s: skipping Part 5; habitat layer(s) not found: %s",
-            county,
-            ", ".join(missing),
+    habitat_transects = None
+    if Run_step5_habitats:
+        if missing:
+            logging.getLogger("barriers_to_migration").warning(
+                "%s: skipping Part 5; habitat layer(s) not found: %s",
+                county,
+                ", ".join(missing),
+            )
+        else:
+            habitat_transects = tag_habitat_intersections_and_export(
+                transect_layers=tagged_transects,
+                config=cfg,
+                out_dir=out_dir,
+                county_name=county,
+                habitat_layers=HABITAT_LAYERS,
+            )
+    elif Run_step6_squeeze:
+        habitat_transects = _load_layers(
+            out_dir, "transects_habitats.gpkg", ["transects_ecosystem_hits"]
         )
-    else:
-        tag_habitat_intersections_and_export(
-            transect_layers=tagged_transects,
+
+    # Coastal squeeze (Part 6)
+    if Run_step6_squeeze and habitat_transects is not None:
+        compute_squeeze_and_export(
+            transect_layers=habitat_transects,
             config=cfg,
             out_dir=out_dir,
             county_name=county,
-            habitat_layers=HABITAT_LAYERS,
+            datum_gpkg=os.path.join(DATUM_DIR, county, "transects.gpkg"),
         )
 
     print("Workflow complete.")

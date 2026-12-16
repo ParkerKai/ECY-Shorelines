@@ -23,9 +23,27 @@ class LayerSpec:
     # Part 5 only: if set, copy these attribute columns onto each transect
     # (value from the intersecting feature nearest the transect origin) instead
     # of adding a Hit_IN_<name> flag.
+    # Use ("*",) to append every non-geometry attribute.
     columns: tuple[str, ...] | None = None
+    # Part 5 append mode: subset of `columns` also kept in transects_ecosystem_hits
+    # (default: all appended columns).
+    hits_columns: tuple[str, ...] | None = None
+    # Part 5 append mode: write these columns to transects_environmental
+    # (with ShoreName) instead of transects_ecosystem_hits.
+    environmental: bool = False
+    # Part 5: keep only features whose attribute is one of the given values,
+    # e.g. {"eocode": ("WET", "EEL")}. Column names match case-insensitively.
+    filters: dict[str, tuple[str, ...]] | None = None
+    # Part 5: with `flag_names`, write one 0/1 column per code of this attribute,
+    # named <layer key>_<flag_names[code]> (no attributes copied).
+    flag_by: str | None = None
+    flag_names: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.hits_columns, str):
+            self.hits_columns = (self.hits_columns,)
+        elif self.hits_columns is not None:
+            self.hits_columns = tuple(self.hits_columns)
         if isinstance(self.columns, str):
             self.columns = (self.columns,)
         elif self.columns is not None:
@@ -156,3 +174,21 @@ ASSETS_SHORELINE = "shoreline"
 ASSETS_RAIL_ECOPIA = "rail_ecopia"
 ASSETS_IMPERVIOUS = "impervious"
 ASSETS_LEVEES = "levees"
+
+# PHS ecode -> ecosystem label used in the PHS_<ecosystem> transect columns
+PHS_ECOSYSTEMS = {
+    "ESTUR": "Esturine_Zone",
+    "BAC": "Biodiversity_Areas_And_Corridor",
+    "WET": "Wetlands",
+    "LAGOON": "Lagoons",
+    "WAFO": "Waterfowl_Concentrations",
+    "EEL": "Eelgrass_Meadows",
+    "CLIFF": "Cliffs_bluffs",
+    "ESRO": "Gray_Whale",
+    "OG": "Old_growth_mature_Forest",
+    "HIHI": "Harlequin_Duck",
+    "ENLU": "Northern_Sea_Otter",
+    "SHBI": "Shorebird_Concentrations",
+    "SNAG": "Snag_rich_Areas",
+    "AISP": "Wood_Duck",
+}

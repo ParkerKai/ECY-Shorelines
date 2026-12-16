@@ -50,7 +50,22 @@ def _read_habitat_layer(
         if spec.layer
         else gpd.read_file(spec.path)
     )
-    return finalize_clean(ensure_crs(gdf, target_crs)).reset_index(drop=True)
+    gdf = finalize_clean(ensure_crs(gdf, target_crs)).reset_index(drop=True)
+    for col, allowed in (spec.filters or {}).items():
+        match = {c.lower(): c for c in gdf.columns}.get(col.lower())
+        if match is None:
+            raise ValueError(
+                f"Habitat layer '{name}' has no filter column '{col}'; "
+                f"available: {[c for c in gdf.columns if c != gdf.geometry.name]}"
+            )
+        wanted = {str(v).strip().upper() for v in allowed}
+        keep = gdf[match].astype(str).str.strip().str.upper().isin(wanted)
+        logger.info(
+            "Habitat layer '%s': %d of %d features match %s in %s",
+            name, int(keep.sum()), len(gdf), match, sorted(wanted),
+        )
+        gdf = gdf[keep].reset_index(drop=True)
+    return gdf
 
 
 def _aggregate_values(joined: pd.DataFrame, key: str, col: str) -> pd.Series:
@@ -83,10 +98,14 @@ def tag_habitat_intersections_and_export(
 ) -> dict[str, gpd.GeoDataFrame]:
     """Tag full transects with intersections and attributes from habitat layers.
 
-    The output keeps one row per transect. For each habitat layer it adds a
+    The base is the ``transects_template`` layer (keys + geometry). Layers with
+    ``flag_by``/``flag_names`` add one 0/1 column per code (``<name>_<label>``).
+    Other layers add a
     ``Hit_IN_<name>`` flag and one prefixed field per non-geometry habitat
     attribute. Multiple distinct attribute values are joined with `` | ``. In
-    the ``transects_hits_only`` layer the flags are named just ``<name>``.
+    the ``transects_ecosystem_hits`` layer the flags are named just ``<name>``.
+    Append-mode layers with ``environmental=True`` go to ``transects_environmental``
+    (together with ``ShoreName``) instead.
 
     Layers whose spec sets ``columns`` (e.g. alongshore ShoreZone lines) are
     instead appended as attributes: each transect takes the values of the
@@ -94,7 +113,11 @@ def tag_habitat_intersections_and_export(
     ``<name>`` for a single column, otherwise ``<name>_<column>``; transects with
     no intersecting feature get null.
     """
-    transects_all = transect_layers["transects_all"].copy().reset_index(drop=True)
+    transects_all = (
+        transect_layers["transects_template"][["path_id", "sample_id", "geometry"]]
+        .copy()
+        .reset_index(drop=True)
+    )
     specs = normalize_asset_specs(habitat_layers)
     if not specs:
         raise ValueError("No habitat layers supplied to Part 5.")
@@ -106,7 +129,10 @@ def tag_habitat_intersections_and_export(
             f"Habitat layer key(s) {clashes} clash with existing transect columns."
         )
     hit_cols: list[str] = []
+    flag_cols: list[str] = []
     append_cols: list[str] = []
+    hits_append_cols: list[str] = []
+    env_append_cols: list[str] = []
     origins: np.ndarray | None = None
     # Small, unfragmented frame used for every spatial join.
     transects_geom = gpd.GeoDataFrame(
@@ -121,15 +147,45 @@ def tag_habitat_intersections_and_export(
 
     for name, spec in specs.items():
         habitat = _read_habitat_layer(name, spec, config.target_crs)
+        if spec.flag_by:
+            match = {c.lower(): c for c in habitat.columns}.get(spec.flag_by.lower())
+            if match is None:
+                raise ValueError(
+                    f"Habitat layer '{name}' has no column '{spec.flag_by}'."
+                )
+            codes = habitat[match].astype(str).str.strip().str.upper()
+            for code, label in (spec.flag_names or {}).items():
+                out_col = f"{name}_{label}"
+                flags = pd.Series(0, index=transects_all.index, dtype=int)
+                sub = habitat[codes == code.strip().upper()]
+                if not sub.empty and not transects_all.empty:
+                    hit = gpd.sjoin(
+                        transects_geom, sub[[sub.geometry.name]],
+                        how="inner", predicate="intersects",
+                    )
+                    flags.iloc[hit["_transect_row_id"].unique()] = 1
+                logger.info(
+                    "%s: %d of %d transects intersect %s.",
+                    county_name, int(flags.sum()), len(flags), out_col,
+                )
+                new_columns[out_col] = flags
+                flag_cols.append(out_col)
+            continue
         append_mode = spec.columns is not None
         if append_mode:
-            missing = [c for c in spec.columns if c not in habitat.columns]
+            all_attrs = [c for c in habitat.columns if c != habitat.geometry.name]
+            append_all = spec.columns == ("*",)
+            attribute_cols = all_attrs if append_all else list(spec.columns)
+            missing = [
+                c
+                for c in attribute_cols + list(spec.hits_columns or ())
+                if c not in habitat.columns
+            ]
             if missing:
                 raise ValueError(
                     f"Habitat layer '{name}' is missing column(s) {missing}; "
-                    f"available: {[c for c in habitat.columns if c != habitat.geometry.name]}"
+                    f"available: {all_attrs}"
                 )
-            attribute_cols = list(spec.columns)
         else:
             attribute_cols = [
                 col for col in habitat.columns if col != habitat.geometry.name
@@ -162,9 +218,16 @@ def tag_habitat_intersections_and_export(
         if append_mode:
             out_names = (
                 {attribute_cols[0]: name}
-                if len(attribute_cols) == 1
+                if len(attribute_cols) == 1 and not append_all
                 else {c: f"{name}_{c}" for c in attribute_cols}
             )
+            if spec.environmental:
+                env_append_cols.extend(out_names.values())
+            else:
+                hits_keep = (
+                    spec.hits_columns if spec.hits_columns is not None else attribute_cols
+                )
+                hits_append_cols.extend(out_names[c] for c in hits_keep)
             if joined is None:
                 for col, out_col in out_names.items():
                     new_columns[out_col] = pd.Series(
@@ -240,13 +303,22 @@ def tag_habitat_intersections_and_export(
             crs=transects_all.crs,
         )
     # In the hits-only layer the flags are named by the bare layer key.
-    transects_hits = transects_all[base_cols + hit_cols + append_cols].rename(
-        columns={c: c.removeprefix("Hit_IN_") for c in hit_cols}
-    )
+    transects_hits = transects_all[
+        base_cols + hit_cols + flag_cols + hits_append_cols
+    ].rename(columns={c: c.removeprefix("Hit_IN_") for c in hit_cols})
+
+    # ShoreName is shared by both outputs.
+    env_cols = [c for c in env_append_cols if c != "ShoreName"]
+    if "ShoreName" in transects_all.columns:
+        env_cols = ["ShoreName"] + env_cols
+    transects_env = transects_all[base_cols + env_cols]
 
     out_gpkg = os.path.join(out_dir, out_name)
-    safe_write_gpkg(transects_all, out_gpkg, "transects_all", mode="w")
-    safe_write_gpkg(transects_hits, out_gpkg, "transects_hits_only", mode="a")
+    safe_write_gpkg(transects_hits, out_gpkg, "transects_ecosystem_hits", mode="w")
+    safe_write_gpkg(transects_env, out_gpkg, "transects_environmental", mode="a")
     logger.info("Part 5 complete: %s", out_gpkg)
 
-    return {"transects_all": transects_all, "transects_hits_only": transects_hits}
+    return {
+        "transects_ecosystem_hits": transects_hits,
+        "transects_environmental": transects_env,
+    }

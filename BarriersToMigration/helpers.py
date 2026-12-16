@@ -103,7 +103,7 @@ def finalize_clean(gdf: GeoDF) -> GeoDF:
 # ---------------------------
 
 
-def safe_write_gpkg(gdf, path, layer, mode=None, engine="pyogrio"):
+def safe_write_gpkg(gdf, path, layer, mode=None, engine="pyogrio", **kwargs):
     """
     Robust writer for GPKG:
     - Ensures parent directory exists
@@ -113,6 +113,7 @@ def safe_write_gpkg(gdf, path, layer, mode=None, engine="pyogrio"):
       With pyogrio, 'w' alone would replace only `layer` and leave stale layers
       from older runs, which later 'a' writes would append rows to.
     - Defaults to 'w' on first write, 'a' thereafter.
+    - Extra kwargs (e.g. layer_metadata) are passed to GeoDataFrame.to_file.
     """
     if gdf is None or gdf.empty:
         # Still create an empty layer if you want; otherwise just return early
@@ -141,7 +142,7 @@ def safe_write_gpkg(gdf, path, layer, mode=None, engine="pyogrio"):
         ensure_gpkg_writable(path)
 
     # 4) Write
-    gdf.to_file(path, layer=layer, driver="GPKG", mode=mode, engine=engine)
+    gdf.to_file(path, layer=layer, driver="GPKG", mode=mode, engine=engine, **kwargs)
 
 
 def write_layers_gpkg(layers: dict[str, gpd.GeoDataFrame], path: str):

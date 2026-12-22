@@ -58,7 +58,7 @@ THIN_DEG = 0.01  # keep one node per THIN_DEG x THIN_DEG cell
 BATCH_NODE_SPAN = (
     400  # node-index span per batch (zarr chunks are 200 nodes x 35064 hours)
 )
-N_WORKERS = 20  # parallel S3 downloads and Dask POT workers
+N_WORKERS = 24  # parallel S3 downloads and Dask POT workers
 PREFETCH = 4  # batches downloaded ahead of processing (~0.5 GB each); bounds RAM use
 
 # output name -> (CORA product, variable)
@@ -299,10 +299,34 @@ def process_batch(i, nodes, data, time, ds0):
     netcdf_safe(events).to_netcdf(BATCH_FOLDER / f"batch_{i:04d}_events.nc")
 
 
-def merge_batches(attrs):
+def with_lonlat(ds, ds0, keep):
+    """Attach lon/lat by node index (older batch files lack them) and keep only current nodes.
+
+    Batches from earlier REGION/THIN_DEG settings may overlap or lie outside the region.
+    """
+    ds = ds.sel(station=ds["station"].isin(keep))
+    nodes = ds["station"].values.astype(int)
+    return ds.assign_coords(
+        lon=("station", ds0["x"].values[nodes].astype("float32")),
+        lat=("station", ds0["y"].values[nodes].astype("float32")),
+    )
+
+
+def merge_batches(attrs, ds0, keep):
     stats_files = sorted(BATCH_FOLDER.glob("batch_*_stats.nc"))
     event_files = sorted(BATCH_FOLDER.glob("batch_*_events.nc"))
-    stats = xr.concat([xr.load_dataset(f) for f in stats_files], dim="station")
+    stats = xr.concat(
+        [with_lonlat(xr.load_dataset(f), ds0, keep) for f in stats_files],
+        dim="station",
+    )
+    _, first = np.unique(stats["station"].values, return_index=True)
+    stats = stats.isel(station=np.sort(first))
+    missing = np.setdiff1d(keep, stats["station"].values)
+    if missing.size:
+        print(
+            f"WARNING: {missing.size} selected nodes have no batch results; "
+            "delete the batches folder and re-run"
+        )
     stats.attrs.update(attrs)
     stats.attrs["direction_convention"] = (
         "CORA swan_DIR: direction from which waves come (meteorological convention), degrees clockwise from north; "
@@ -312,9 +336,11 @@ def merge_batches(attrs):
 
     events = []
     for f in event_files:
-        e = xr.load_dataset(f)
+        e = with_lonlat(xr.load_dataset(f), ds0, keep)
         events.append(e.assign_coords(event=np.arange(e.sizes["event"])))
     events = xr.concat(events, dim="station", join="outer")
+    _, first = np.unique(events["station"].values, return_index=True)
+    events = events.isel(station=np.sort(first))
     events.attrs.update(attrs)
     events.attrs["event_selection"] = (
         "Hs, Tp, direction sampled at each node's declustered Hs POT events"
@@ -391,7 +417,9 @@ def main():
             "period": f"{str(time[0])[:10]} to {str(time[-1])[:10]}",
             "n_boot": N_BOOT,
             "date_processed": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
+        },
+        ds0,
+        nodes,
     )
 
 

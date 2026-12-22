@@ -44,7 +44,7 @@ STATS_FILE = DATA_DIR / "CoraMap_Stats.nc"
 EVENTS_FILE = DATA_DIR / "CoraMap_Extremes_Events.nc"
 
 # Select region: "Washington", "OuterCoast", or "PugetSound" or "NorthWA"
-REGION = "PugetSound"
+REGION = "NorthWA"
 
 # Region definitions: (lon_min, lon_max, lat_min, lat_max)
 REGIONS_EXTENT = {

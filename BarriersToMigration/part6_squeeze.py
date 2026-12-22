@@ -1,9 +1,40 @@
-"""Part 6: coastal squeeze - available habitat elevation range along transects.
+"""Part 6: coastal squeeze - habitat length available along transects.
 
-For each habitat rule in the rules workbook, select the transects flagged by the
-"Habitat Present" pandas query (run on ``transects_ecosystem_hits`` from Part 5) and
-measure how much of each transect lies within the habitat's depth range, using
-the most recent topobathy DEM and per-transect tidal datums.
+For each habitat rule in the rules workbook (HabitatShiftRules.xlsx), select the
+transects flagged by the "Habitat Present" pandas query (run on
+``transects_ecosystem_hits`` from Part 5). Each transect is sampled every
+``SAMPLE_SPACING_M`` from the most recent topobathy DEM, and the habitat length is
+the linear distance (m) along the transect whose elevation lies inside the habitat's
+depth range, measured relative to the transect's local tidal datum
+(``transect_bases_tidal_datums``).
+
+Scenarios
+    Every length is computed for the *current* condition and again for each
+    ``RSLR_<year>`` column in ``transects_hazards`` (barriers_hazards.gpkg, Part 4),
+    where the datum(s) are raised by that relative sea-level rise (feet -> m).
+
+Barrier limit
+    Transects run seaward -> origin -> landward with the origin at mid-length. Only
+    samples seaward of the first hard-barrier hit (``barrier_hits`` in
+    barriers_hard.gpkg, Part 3) count towards a length. Transects with no hit are
+    not limited.
+
+Outputs (in the county output folder)
+    transects_squeeze.gpkg - one layer per habitat rule, containing the transect
+        keys, the columns used by the rule's query, and:
+        ``<habitat>_available_m``                 length (m), current datums
+        ``<habitat>_available_m_RSLR_<year>``     length (m), datums raised by RSLR
+        ``barrier_limited_Current`` / ``barrier_limited_RSLR_<year>``
+            1 if, in that scenario, part of the habitat's elevation range lies
+            landward of the first barrier hit (so the length was cut short), else 0.
+            Each scenario is flagged independently.
+        ``barrier_dist_m``    distance (m) from the origin to the first barrier hit
+            (null if none), ``squeeze_datum``, ``depth_min_m``, ``depth_max_m``
+            (range relative to the datum).
+    intertidal.gpkg - layer ``intertidal``: the same measurements for the zone
+        between MLLW and MHHW on every transect having both datums
+        (``Intertidal_available_m*``, ``barrier_limited_*``, ``barrier_dist_m``,
+        ``tidal_range_m``).
 """
 
 import logging
@@ -185,6 +216,11 @@ def _read_datums(datum_gpkg: str) -> pd.DataFrame | None:
     return df.drop_duplicates(KEYS)
 
 
+def _barrier_limited_col(scenario: str) -> str:
+    """Column name of the barrier-limited flag; scenario "" is the current condition."""
+    return f"barrier_limited_{scenario.lstrip('_') or 'Current'}"
+
+
 def _read_rslr_and_barriers(
     out_dir: str, hits: pd.DataFrame
 ) -> tuple[dict[str, np.ndarray], np.ndarray]:
@@ -226,13 +262,22 @@ def compute_squeeze_and_export(
     rules_path: str = RULES_PATH,
     out_name: str = "transects_squeeze.gpkg",
 ) -> dict[str, gpd.GeoDataFrame]:
-    """Write one layer per habitat with ``<habitat>_available_m`` per transect.
+    """Compute habitat lengths for every rule plus the intertidal zone and write them.
 
-    Each layer is the transects_template (keys + geometry) for the selected
-    transects, plus the columns used in the habitat's rule query.
-    The attribute is the length (m) of the transect, seaward of the first barrier
-    hit, whose DEM elevation lies
-    within the habitat's range relative to the transect's local tidal datum.
+    Args:
+        transect_layers: Part 5 output; must contain ``transects_ecosystem_hits``.
+        config: Workflow config (target CRS is used to reproject to the DEM).
+        out_dir: County output folder; also where Parts 3 and 4 outputs are read from.
+        county_name: Used to find the DEM (``<DEM_DIR>/<county>_dem.tif``) and in logs.
+        datum_gpkg: GeoPackage holding the ``transect_bases_tidal_datums`` layer.
+        dem_path: Override the DEM path.
+        rules_path: Habitat rules workbook.
+        out_name: File name of the habitat-layer GeoPackage.
+
+    Returns:
+        ``{layer name: GeoDataFrame}`` for each habitat and ``"intertidal"``; empty
+        if the DEM, datums, or rules are unavailable. See the module docstring for
+        the output columns and the barrier-limit logic.
     """
     dem_path = dem_path or os.path.join(DEM_DIR, f"{county_name}_dem.tif")
     if not os.path.exists(dem_path):
@@ -272,9 +317,16 @@ def compute_squeeze_and_export(
             continue
         selections[n] = sel
 
-    needed = (
-        np.unique(np.concatenate([s.to_numpy() for s in selections.values()]))
-        if selections else np.array([], dtype=int)
+    # Intertidal (MLLW..MHHW) is computed for every transect with both datums.
+    tide_cols = ["MLLW_navd88_m", "MHHW_navd88_m"]
+    if all(c in hits.columns for c in tide_cols):
+        tidal_ids = hits.index[hits[tide_cols].notna().all(axis=1)].to_numpy()
+    else:
+        logger.warning("%s: Part 6: MLLW/MHHW datums missing; no intertidal.", county_name)
+        tidal_ids = np.array([], dtype=int)
+
+    needed = np.unique(
+        np.concatenate([s.to_numpy() for s in selections.values()] + [tidal_ids])
     )
     if needed.size == 0:
         logger.info("%s: Part 6: no transects matched any habitat rule.", county_name)
@@ -339,8 +391,10 @@ def compute_squeeze_and_export(
         for s in scenarios:
             out[f"{habitat_name}_available_m{s}"] = avail[s]
         for s in scenarios:
-            out[f"barrier_limited{s}"] = blocked[s]
-        out["barrier_dist_m"] = barrier_dist[sel.to_numpy()]
+            out[_barrier_limited_col(s)] = blocked[s]
+        out["barrier_dist_m"] = np.where(
+            np.isfinite(barrier_dist[sel.to_numpy()]), barrier_dist[sel.to_numpy()], np.nan
+        )
         out["squeeze_datum"] = rule["datum"]
         out["depth_min_m"] = rule["min_m"]
         out["depth_max_m"] = rule["max_m"]
@@ -355,4 +409,57 @@ def compute_squeeze_and_export(
             if np.isfinite(squeeze).any() else math.nan,
         )
     logger.info("Part 6 complete: %s", out_gpkg)
+
+    if tidal_ids.size:
+        results["intertidal"] = _export_intertidal(
+            hits, tidal_ids, profiles, lengths, rslr_m, barrier_dist, out_dir, county_name
+        )
     return results
+
+
+def _export_intertidal(
+    hits: gpd.GeoDataFrame,
+    ids: np.ndarray,
+    profiles: dict[int, np.ndarray],
+    lengths: dict[int, float],
+    rslr_m: dict[str, np.ndarray],
+    barrier_dist: np.ndarray,
+    out_dir: str,
+    county_name: str,
+) -> gpd.GeoDataFrame:
+    """Write intertidal.gpkg: transect length (m) between MLLW and MHHW, seaward of the
+    first barrier hit, for present day and each RSLR year (both datums raised)."""
+    mllw = hits.loc[ids, "MLLW_navd88_m"].to_numpy(float)
+    mhhw = hits.loc[ids, "MHHW_navd88_m"].to_numpy(float)
+    scenarios = {"": np.zeros(len(ids))}
+    scenarios.update({f"_{c}": v[ids] for c, v in rslr_m.items()})
+    avail = {s: np.full(len(ids), np.nan) for s in scenarios}
+    blocked = {s: np.zeros(len(ids), dtype=int) for s in scenarios}
+    for k, i in enumerate(ids):
+        z, length = profiles[i], lengths[i]
+        if not np.isfinite(z).any():
+            continue
+        pos = (np.arange(len(z)) + 0.5) / len(z) * length
+        seaward = pos <= length / 2 + barrier_dist[i]
+        for s, rise in scenarios.items():
+            if np.isnan(rise[k]):
+                continue
+            inside = (z >= mllw[k] + rise[k]) & (z <= mhhw[k] + rise[k])
+            avail[s][k] = (inside & seaward).sum() * length / len(z)
+            blocked[s][k] = int((inside & ~seaward).any())
+
+    out = gpd.GeoDataFrame(
+        hits.loc[ids, KEYS + ["geometry"]].copy(), geometry="geometry", crs=hits.crs
+    )
+    for s in scenarios:
+        out[f"Intertidal_available_m{s}"] = avail[s]
+    for s in scenarios:
+        out[_barrier_limited_col(s)] = blocked[s]
+    out["barrier_dist_m"] = np.where(
+        np.isfinite(barrier_dist[ids]), barrier_dist[ids], np.nan
+    )
+    out["tidal_range_m"] = mhhw - mllw
+    path = os.path.join(out_dir, "intertidal.gpkg")
+    safe_write_gpkg(out, path, "intertidal", mode="w")
+    logger.info("%s: Part 6: intertidal %d transects: %s", county_name, len(out), path)
+    return out

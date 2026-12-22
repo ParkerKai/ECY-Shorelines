@@ -1,9 +1,13 @@
 """Most-recent-lidar DEM mosaic with CoNED bathymetry patched in below the water line.
 
 Same workflow as MostRecentDEM.py (newest valid scan wins at every pixel, per
-county, inside the shorezone), but lidar only images the land and the sea
+county, inside the footprint), but lidar only images the land and the sea
 surface, so the intertidal transition is patched with the USGS CoNED topobathy
 DEMs (PugetSound, StraitJuanDeFuca, WestCoast; metres NAVD88).
+
+The footprint is the shorezone region plus connected land below a smoothed ~10 m
+contour of the CoNED DEMs (MostRecentDEM.build_footprint); saved as
+<region>_footprint.gpkg.
 
 Patching rule, per output pixel:
   * Lidar is "water" when it is at or below MHHW (nearest transect base point,
@@ -56,6 +60,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
+import geopandas as gpd
 import numpy as np
 import pyogrio
 import rasterio
@@ -78,6 +83,7 @@ from MostRecentDEM import (
     GDAL_CACHE_MB,
     TILE,
     N_WORKERS,
+    build_footprint,
     build_hillshade,
     build_scan_vrt,
     region_blocks,
@@ -518,12 +524,38 @@ def polygonize_coverage(cov_tif, sources, work, out_shp):
 #################### Per-region driver ######################
 
 
+def coned_footprint_sources(work):
+    """Per-product CoNED VRTs, lowest priority first so higher priority overwrites."""
+    srcs = []
+    for name, pattern in reversed(list(COARSE_DEMS.items())):
+        files = sorted(CONED_ROOT.glob(pattern))
+        if files:
+            vrt = work / f"coned_{name}_footprint.vrt"
+            gdal.BuildVRT(str(vrt), [str(p) for p in files])
+            srcs.append(str(vrt))
+    return srcs
+
+
 def process_region(region, tiles, flagged):
     print(f"\n=== {region} ===")
     started = time.time()
-    region_geom = load_region_geometry(region)
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    fp_work = TMP_ROOT / f"{region}_footprint"
+    shutil.rmtree(fp_work, ignore_errors=True)
+    fp_work.mkdir(parents=True, exist_ok=True)
+    try:
+        region_geom = build_footprint(
+            region, load_region_geometry(region), coned_footprint_sources(fp_work)
+        )
+    finally:
+        shutil.rmtree(fp_work, ignore_errors=True)
+    pyogrio.write_dataframe(
+        gpd.GeoDataFrame(geometry=[region_geom], crs=OUTPUT_CRS),
+        OUT_ROOT / f"{region}_footprint.gpkg",
+        driver="GPKG",
+    )
     scans = select_scans(region_geom, tiles, flagged)
-    print(f"  {len(scans)} scans intersect the shorezone")
+    print(f"  {len(scans)} scans intersect the footprint")
     if not scans:
         return
     check_mask_coverage([s["scan"] for s in scans])

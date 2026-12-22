@@ -24,7 +24,7 @@ import os
 import geopandas as gpd
 
 from config import BarrierConfig, LayerSpec
-from helpers import layer_spec_exists
+from helpers import clear_step_outputs, layer_spec_exists
 from part1_trim import trim_and_export
 from part2_transects import generate_transects
 from part3_barriers import find_barriers_and_export
@@ -167,6 +167,20 @@ for county in county_list:
 
     """Run all three processing stages (trim/export, transect generation, barrier finding) for the configured county."""
     os.makedirs(out_dir, exist_ok=True)
+    # Start each enabled step from clean GeoPackages (no stale layers/versions).
+    for _step, _enabled in enumerate(
+        (
+            Run_step1_trim,
+            Run_step2_transects,
+            Run_step3_barriers,
+            Run_step4_hazards,
+            Run_step5_habitats,
+            Run_step6_squeeze,
+        ),
+        start=1,
+    ):
+        if _enabled:
+            clear_step_outputs(out_dir, _step)
     if Run_step1_trim:
         county_layers = trim_and_export(
             county_name_lower=county,

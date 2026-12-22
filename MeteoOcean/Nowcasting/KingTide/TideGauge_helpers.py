@@ -34,6 +34,7 @@ TEMP_DIR = Path(
 )
 OBS_PRODUCT = "water_level"  # preliminary 6-min observations
 PRED_INTERVAL = "6"  # 6-min predictions
+M_TO_FT = 1 / 0.3048  # archive and COOPS downloads are metric; all analysis is in feet
 
 
 def load_gauge_datum(gauge_id: str) -> str:
@@ -82,8 +83,9 @@ def load_tide_gauge_data(gauge_id: str) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame
-        Hourly DatetimeIndex with columns 'waterlevel' (observed, m),
-        'predicted_wl' (predicted tide, m) and 'ntr' (observed - predicted, m).
+        Hourly DatetimeIndex with columns 'waterlevel' (observed, ft),
+        'predicted_wl' (predicted tide, ft) and 'ntr' (observed - predicted, ft);
+        converted from the archive's metres on load.
         Predictions can extend beyond the observed record (waterlevel is NaN there).
     """
     path = TIDE_GAUGE_ARCHIVE / f"NOAA_TG_{gauge_id}" / "combined_resolved.parquet"
@@ -96,8 +98,8 @@ def load_tide_gauge_data(gauge_id: str) -> pd.DataFrame:
 
     out = pd.DataFrame(
         {
-            "waterlevel": pd.to_numeric(df["v_obs"], errors="coerce"),
-            "predicted_wl": pd.to_numeric(df["v_pred"], errors="coerce"),
+            "waterlevel": pd.to_numeric(df["v_obs"], errors="coerce") * M_TO_FT,
+            "predicted_wl": pd.to_numeric(df["v_pred"], errors="coerce") * M_TO_FT,
         }
     )
     out["ntr"] = out["waterlevel"] - out["predicted_wl"]
@@ -201,7 +203,7 @@ def supplement_tide_gauge_data(
 
     Parameters
     ----------
-    archive : DataFrame with columns waterlevel, predicted_wl, ntr (hourly, GMT, metric).
+    archive : DataFrame with columns waterlevel, predicted_wl, ntr (hourly, GMT, feet).
     datum : vertical datum of the archive (from the metadata sidecar).
 
     Returns
@@ -229,8 +231,8 @@ def supplement_tide_gauge_data(
 
     new = pd.DataFrame(
         {
-            "waterlevel": obs.set_index("t")["v"] if len(obs) else None,
-            "predicted_wl": pred.set_index("t")["v"] if len(pred) else None,
+            "waterlevel": obs.set_index("t")["v"] * M_TO_FT if len(obs) else None,
+            "predicted_wl": pred.set_index("t")["v"] * M_TO_FT if len(pred) else None,
         }
     )
     new = new[new.index > last_obs]

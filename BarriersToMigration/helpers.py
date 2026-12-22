@@ -103,6 +103,28 @@ def finalize_clean(gdf: GeoDF) -> GeoDF:
 # ---------------------------
 
 
+STEP_OUTPUT_GPKGS = {
+    1: ("county_data.gpkg",),
+    2: ("transects.gpkg",),
+    3: ("barriers_hard.gpkg",),
+    4: ("barriers_hazards.gpkg",),
+    5: ("transects_habitats.gpkg",),
+    6: ("transects_squeeze.gpkg", "intertidal.gpkg"),
+}
+
+
+def clear_step_outputs(out_dir: str, step: int) -> None:
+    """Delete the GeoPackages (and SQLite sidecar files) a workflow step writes,
+    so the step starts from a clean file and no stale layers survive appends."""
+    for name in STEP_OUTPUT_GPKGS[step]:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = os.path.join(out_dir, name + suffix)
+            if os.path.exists(path):
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                os.remove(path)
+                logger.info("Step %d: deleted old output %s", step, path)
+
+
 def safe_write_gpkg(gdf, path, layer, mode=None, engine="pyogrio", **kwargs):
     """
     Robust writer for GPKG:

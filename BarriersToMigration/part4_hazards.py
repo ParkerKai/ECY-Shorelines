@@ -145,7 +145,7 @@ def flag_hazard_hits_and_export(
             int((pid, sid) in inside_keys)
             for pid, sid in zip(transects["path_id"], transects["sample_id"], strict=True)
         ]
-        hit_layers[f"BarrierHit_{name}"] = layer
+        hit_layers[f"BarrierHit_{name}"] = layer[layer[col] == 1].drop(columns=[col])
 
         logger.info(
             "%s: %d of %d barrier hits fall within hazard '%s'.",

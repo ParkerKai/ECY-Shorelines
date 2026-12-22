@@ -52,11 +52,13 @@ DECLUSTER_HOURS = 72  # Minimum separation between independent events (hours)
 # King tide search: each winter (labelled by the year it starts in Oct) is searched
 # from Oct 1 to Mar 31 and the top N non-overlapping 5-day periods are found automatically.
 KING_TIDE_SEARCH = ((10, 1), (3, 31))
+UPCOMING_PLOT_RANGE = ((11, 1), (3, 31))  # (month, day) window shown on the upcoming winter plot
 KING_TIDE_N_PERIODS = 3
 KING_TIDE_MIN_SEPARATION_DAYS = (
     20  # Min spacing between period starts (king tides recur ~ every 29.5 d)
 )
 KING_TIDE_PERIOD_NAMES = [f"Period_{i + 1}" for i in range(KING_TIDE_N_PERIODS)]
+KING_TIDE_MARKERS = ["o", "s", "^", "D", "v", "P"]  # one marker per period
 
 KING_TIDE_WINDOW_DAYS = 5  # Length of each king tide period (days)
 KING_TIDE_MIN_COVERAGE = (
@@ -300,7 +302,7 @@ class ExtremeValueAnalyzer:
         return float(self.ds["events_per_year"].values[0])
 
     def return_levels(self) -> pd.DataFrame:
-        """Return levels (m) for each return period: GPD and empirical."""
+        """Return levels (ft) for each return period: GPD and empirical."""
         df = pd.DataFrame(
             {
                 "gpd": self.ds["return_level_gpd"].values[0],
@@ -310,8 +312,31 @@ class ExtremeValueAnalyzer:
         )
         return df.loc[df.index.isin(self.return_periods)]
 
-    def plot_gpd_fit(self) -> plt.Figure:
-        """Fitted GPD return level curve with empirical return levels as dots."""
+    def _return_period_of(self, value: float, rp_smooth, rl) -> float:
+        """Return period of a level: GPD curve where covered, else empirical event rank."""
+        if rl[0] <= value <= rl[-1]:
+            return float(np.exp(np.interp(value, rl, np.log(rp_smooth))))
+        if value > rl[-1]:
+            return float(rp_smooth[-1])
+        n_years = self.events.size / self.events_per_year
+        rank = (self.events.to_numpy() > value).sum() + 1
+        return float((n_years + 0.12) / (rank - 0.44))
+
+    def plot_gpd_fit(
+        self,
+        metrics: Optional[pd.DataFrame] = None,
+        metric_col: str = "max_wl",
+        ylabel: Optional[str] = None,
+        title: str = "GPD Fit: Extreme Water Levels",
+        current_max: Optional[float] = None,
+        current_label: str = "Current winter max",
+    ) -> plt.Figure:
+        """
+        Fitted GPD return level curve with empirical return levels as dots.
+
+        If metrics (output of king_tide_metrics) is given, each king tide's
+        metric_col value is added at its return period: colour = year, marker = period.
+        """
         full = pd.Series(self.ds["return_level_gpd"].values[0], index=self.rp_all)
         rp_smooth = self.rp_dense
         rl = full.loc[rp_smooth].to_numpy()
@@ -332,12 +357,55 @@ class ExtremeValueAnalyzer:
             label="Empirical (declustered events)",
         )
         ax.axhline(self.threshold, color="k", ls=":", lw=1, label="POT threshold")
+
+        if metrics is not None:
+            d = metrics.dropna(subset=[metric_col])
+            if len(d):
+                rps = [self._return_period_of(v, rp_smooth, rl) for v in d[metric_col]]
+                sc = None
+                for name, marker in zip(KING_TIDE_PERIOD_NAMES, KING_TIDE_MARKERS):
+                    m = (d["period"] == name).to_numpy()
+                    if not m.any():
+                        continue
+                    sc = ax.scatter(
+                        np.asarray(rps)[m],
+                        d.loc[m, metric_col],
+                        c=d.loc[m, "year"],
+                        cmap="viridis",
+                        vmin=d["year"].min(),
+                        vmax=d["year"].max(),
+                        marker=marker,
+                        s=60,
+                        edgecolor="k",
+                        linewidth=0.6,
+                        zorder=5,
+                        label=f"King tide {name.replace('_', ' ')}",
+                    )
+                fig.colorbar(sc, ax=ax, label="Winter start year")
+
         ax.set_xlabel("Return period (years)")
         ax.set_ylabel(
-            f"Water level (m {self.datum})" if self.datum else "Water level (m)"
+            ylabel
+            or (f"Water level (ft {self.datum})" if self.datum else "Water level (ft)")
         )
-        ax.set_title("GPD Fit: Extreme Water Levels", fontweight="bold")
+        ax.set_title(title, fontweight="bold")
         ax.set_xlim(left=0.5)
+        if current_max is not None and np.isfinite(current_max):
+            rp = self._return_period_of(current_max, rp_smooth, rl)
+            ax.hlines(
+                current_max, ax.get_xlim()[0], rp, color="red", ls="--", lw=1.5, alpha=0.8
+            )
+            ax.vlines(
+                rp, ax.get_ylim()[0], current_max, color="red", ls="--", lw=1.5, alpha=0.8
+            )
+            ax.plot(
+                [],
+                [],
+                color="red",
+                ls="--",
+                lw=1.5,
+                label=f"{current_label}: {current_max:.2f} ft ({rp:.1f}-yr event)",
+            )
         ax.legend()
         ax.grid(True, alpha=0.3, which="both")
         return fig
@@ -378,10 +446,44 @@ def plot_king_tide_levels(
         ax.plot(years, pred_max, "o-", color="tab:blue", label="Predicted (max)")
         ax.plot(years, obs_max, "o-", color="tab:red", label="Observed (max)")
         _highlight_year(ax, upcoming_year)
-        ax.set_ylabel(f"Water level (m {datum})" if datum else "Water level (m)")
+        ax.set_ylabel(f"Water level (ft {datum})" if datum else "Water level (ft)")
         ax.set_title(name.replace("_", " "), loc="left", fontweight="bold")
         ax.grid(True, alpha=0.3)
         ax.legend(loc="lower right", bbox_to_anchor=(1, 1), ncol=2, frameon=False)
+    axes[-1].set_xlabel("Winter start year (Oct)")
+    fig.tight_layout()
+    return fig
+
+
+def plot_king_tide_levels_stacked(
+    metrics: pd.DataFrame,
+    datum: str = "",
+    upcoming_year: Optional[int] = None,
+) -> plt.Figure:
+    """
+    One axis per king tide period: translucent bars of max predicted tide (blue)
+    with max NTR (green) stacked on top (a negative NTR overlaps the tide bar),
+    and a line for the max observed water level.
+    """
+    fig, axes = plt.subplots(
+        KING_TIDE_N_PERIODS, 1, figsize=(12, 3.5 * KING_TIDE_N_PERIODS), sharex=True
+    )
+    for ax, name in zip(np.atleast_1d(axes), KING_TIDE_PERIOD_NAMES):
+        d = metrics[metrics["period"] == name].sort_values("year")
+        tide = d["max_tide"].to_numpy()
+        ntr = d["max_ntr"].fillna(0).to_numpy()
+        ax.bar(d["year"], tide, width=0.7, color="tab:blue", alpha=0.4,
+               edgecolor="tab:blue", label="Predicted tide (max)")
+        ax.bar(d["year"], ntr, width=0.7, bottom=tide, color="tab:green", alpha=0.5,
+               edgecolor="tab:green", label="NTR (max, stacked)")
+        ax.plot(d["year"], d["max_wl"], "o-", color="tab:red", ms=4, label="Observed water level (max)")
+        _highlight_year(ax, upcoming_year)
+        low = np.nanmin(np.concatenate([tide, tide + ntr, d["max_wl"].to_numpy()])) if len(d) else None
+        ax.set_ylim(bottom=low - 1 if low is not None else None)
+        ax.set_ylabel(f"Water level (ft {datum})" if datum else "Water level (ft)")
+        ax.set_title(name.replace("_", " "), loc="left", fontweight="bold")
+        ax.grid(True, alpha=0.3)
+        ax.legend(loc="lower right", bbox_to_anchor=(1, 1), ncol=3, frameon=False)
     axes[-1].set_xlabel("Winter start year (Oct)")
     fig.tight_layout()
     return fig
@@ -429,9 +531,17 @@ def king_tide_metrics(
 
 
 def plot_king_tide_metric_boxplots(
-    metrics: pd.DataFrame, datum: str = ""
+    metrics: pd.DataFrame,
+    datum: str = "",
+    highlight: Optional[pd.DataFrame] = None,
+    highlight_label: str = "",
 ) -> plt.Figure:
-    """One axis per metric; one box per king tide period, sampled over all years."""
+    """
+    One axis per metric; one box per king tide period, sampled over all years.
+
+    highlight: metrics rows (one per period) of a single year, drawn as coloured
+    dots on each box where the value is available.
+    """
     fig, axes = plt.subplots(1, len(METRICS), figsize=(5 * len(METRICS), 5))
     for ax, (col, title) in zip(axes, METRICS.items()):
         data = [
@@ -441,11 +551,25 @@ def plot_king_tide_metric_boxplots(
         ax.boxplot(
             data, tick_labels=[n.replace("_", " ") for n in KING_TIDE_PERIOD_NAMES]
         )
+        if highlight is not None:
+            for i, n in enumerate(KING_TIDE_PERIOD_NAMES, start=1):
+                v = highlight.loc[highlight["period"] == n, col].dropna()
+                ax.scatter(
+                    [i] * len(v),
+                    v,
+                    color="tab:orange",
+                    edgecolor="k",
+                    s=70,
+                    zorder=5,
+                    label=highlight_label if i == 1 else None,
+                )
+            if ax is axes[0] and highlight_label:
+                ax.legend(loc="upper left")
         ax.set_title(title, fontweight="bold")
         ax.set_ylabel(
-            f"Water level (m {datum})"
+            f"Water level (ft {datum})"
             if datum and col != "max_ntr"
-            else "Water level (m)"
+            else "Water level (ft)"
         )
         ax.grid(True, alpha=0.3)
     fig.tight_layout()
@@ -474,9 +598,9 @@ def plot_king_tide_metric_timeseries(
         _highlight_year(ax, upcoming_year)
         ax.set_title(title, loc="left", fontweight="bold")
         ax.set_ylabel(
-            f"Water level (m {datum})"
+            f"Water level (ft {datum})"
             if datum and col != "max_ntr"
-            else "Water level (m)"
+            else "Water level (ft)"
         )
         ax.grid(True, alpha=0.3)
     axes[0].legend(
@@ -568,7 +692,7 @@ def plot_upcoming_winter(
             .max()
         )
         ax.annotate(
-            f"{name.replace('_', ' ')}\n{info['peak_time']:%b %d}\n{peak:.2f} m",
+            f"{name.replace('_', ' ')}\n{info['peak_time']:%b %d}\n{peak:.2f} ft",
             (info["peak_time"], peak),
             xytext=(0, 12),
             textcoords="offset points",
@@ -578,11 +702,14 @@ def plot_upcoming_winter(
         )
     if start <= now <= end:
         ax.axvline(now, color="k", ls="--", lw=1, label="Now")
-    ax.set_ylabel(f"Water level (m {datum})" if datum else "Water level (m)")
+    ax.set_ylabel(f"Water level (ft {datum})" if datum else "Water level (ft)")
     ax.set_title(
         f"King Tides: Winter {upcoming_year}-{upcoming_year + 1}", fontweight="bold"
     )
-    ax.set_ylim(top=w["predicted_wl"].max() + 0.5)
+    x0 = pd.Timestamp(upcoming_year, *UPCOMING_PLOT_RANGE[0])
+    x1 = pd.Timestamp(upcoming_year + 1, *UPCOMING_PLOT_RANGE[1]) + pd.Timedelta(days=1)
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(top=w["predicted_wl"].loc[x0:x1].max() + 1.5)
     ax.grid(True, alpha=0.3)
     ax.legend(loc="lower right", ncol=3)
     fig.tight_layout()

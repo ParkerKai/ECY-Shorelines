@@ -1,10 +1,15 @@
 """Most-recent-lidar DEM mosaic and hillshade, per county.
 
-For each county the scans in the tile index that intersect the barrier_region
-(shorezone) polygon are mosaicked into one continuous DEM. At every pixel the
+For each county the scans in the tile index that intersect the footprint are
+mosaicked into one continuous DEM. At every pixel the
 most recent scan with valid data wins; older scans only fill what newer ones do
 not cover. Scans flagged "Flag Drop" in the uncertainty Excel file are skipped,
 as in TransectShorelineChangeContour.py.
+
+The footprint is the barrier_region (shorezone) polygon plus any adjoining land
+below a smoothed ~10 m (NAVD88) contour taken from the rough county DEMs in
+COUNTY_DEM_ROOT (see build_footprint); it is also saved
+as <region>_footprint.gpkg.
 
 How it runs:
   1. Each scan's tiles are wrapped in a VRT and then a warped VRT (bilinear,
@@ -34,13 +39,17 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
+import geopandas as gpd
 import numpy as np
 import pyogrio
 import rasterio
+import rasterio.features
 import shapely
+import shapely.geometry
 from osgeo import gdal, ogr, osr
 from rasterio.features import rasterize
 from rasterio.windows import Window
+from scipy.ndimage import gaussian_filter, label
 
 from TransectShorelineChange import REGIONS, load_uncertainty, scan_year
 from TransectShorelineChangeContour import (
@@ -67,8 +76,98 @@ TILE = 512
 # Approximate cell size (m) of the scan-coverage polygons.
 COVERAGE_RES_M = 5.0
 
+# Landward bound: smoothed contour from the rough county DEMs (metres, NAVD88).
+COUNTY_DEM_ROOT = Path(r"D:\Data\DEM\DEM_ByCounty")
+CONTOUR_Z_M = 10.0
+CONTOUR_RES_M = 15.0  # working grid, close to the county DEM's ~13.7 m cells
+CONTOUR_SMOOTH_M = 50.0  # gaussian sigma applied to the DEM before contouring
+LANDWARD_MAX_M = 1500.0  # the footprint never reaches farther than this from the region
+LAND_Z_M = 0.25  # county DEM is 0 over water; above this counts as land
+MIN_PATCH_M2 = 20000.0  # drop isolated high/low patches smaller than this
+
 GDAL_CACHE_MB = 1024
 CREATION = ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=YES", "NUM_THREADS=ALL_CPUS"]
+
+
+#################### Landward bound (smoothed contour) ######################
+
+
+def county_dem_path(region):
+    return COUNTY_DEM_ROOT / f"{region.replace('_', '')}_dem"
+
+
+def build_footprint(region, region_geom, dem_src=None):
+    """Region geometry plus adjoining land below the smoothed CONTOUR_Z_M contour.
+
+    dem_src is the rough DEM to contour (gdal path or dataset; default the county
+    DEM of the region).
+
+    The region is kept whole; land within LANDWARD_MAX_M of it that lies below the
+    contour is added. The county DEM is rough (water = 0), so it is smoothed
+    before the contour is taken.
+    """
+    reach = region_geom.buffer(LANDWARD_MAX_M)
+    minx, miny, maxx, maxy = snap_bounds(reach.bounds, CONTOUR_RES_M)
+    width = int(round((maxx - minx) / CONTOUR_RES_M))
+    height = int(round((maxy - miny) / CONTOUR_RES_M))
+    src = gdal.Warp(
+        "",
+        dem_src if dem_src is not None else str(county_dem_path(region)),
+        options=gdal.WarpOptions(
+            format="MEM",
+            dstSRS=OUTPUT_CRS,
+            xRes=CONTOUR_RES_M,
+            yRes=CONTOUR_RES_M,
+            outputBounds=(minx, miny, maxx, maxy),
+            resampleAlg="bilinear",
+            outputType=gdal.GDT_Float32,
+            dstNodata=NODATA,
+        ),
+    )
+    z = src.GetRasterBand(1).ReadAsArray().astype("float32")
+    src = None
+    z[(z == NODATA) | ~np.isfinite(z) | (z > 1e30)] = 0.0
+    z = gaussian_filter(z, CONTOUR_SMOOTH_M / CONTOUR_RES_M)
+
+    transform = rasterio.transform.from_origin(minx, maxy, CONTOUR_RES_M, CONTOUR_RES_M)
+    cell = CONTOUR_RES_M**2
+
+    def to_geom(mask):
+        polys = [
+            shapely.geometry.shape(g)
+            for g, v in rasterio.features.shapes(
+                mask.astype("uint8"), mask=mask, transform=transform
+            )
+        ]
+        return shapely.union_all(polys) if polys else shapely.Polygon()
+
+    high = remove_small(z > CONTOUR_Z_M, MIN_PATCH_M2 / cell)
+    high = ~remove_small(~high, MIN_PATCH_M2 / cell)
+    high_geom = to_geom(high)
+    land_geom = to_geom(z > LAND_Z_M)
+    added = shapely.make_valid(
+        reach.intersection(land_geom).difference(high_geom).difference(region_geom)
+    )
+    # Keep only pieces sharing an edge with the region: no slivers or detached areas.
+    parts = [
+        g
+        for g in getattr(added, "geoms", [added])
+        if g.geom_type == "Polygon"
+        and g.area >= MIN_PATCH_M2
+        and g.boundary.intersection(region_geom).length >= CONTOUR_RES_M
+    ]
+    return shapely.make_valid(shapely.union_all([region_geom, *parts]))
+
+
+def remove_small(mask, min_cells):
+    """Drop True connected components smaller than min_cells."""
+    labels, n = label(mask)
+    if n == 0:
+        return mask
+    sizes = np.bincount(labels.ravel())
+    keep = sizes >= min_cells
+    keep[0] = False
+    return keep[labels]
 
 
 def select_scans(region_geom, tiles, flagged):
@@ -310,9 +409,15 @@ def region_blocks(region_geom, width, height, out_bounds, res):
 def process_region(region, tiles, flagged):
     print(f"\n=== {region} ===")
     started = time.time()
-    region_geom = load_region_geometry(region)
+    region_geom = build_footprint(region, load_region_geometry(region))
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    pyogrio.write_dataframe(
+        gpd.GeoDataFrame(geometry=[region_geom], crs=OUTPUT_CRS),
+        OUT_ROOT / f"{region}_footprint.gpkg",
+        driver="GPKG",
+    )
     scans = select_scans(region_geom, tiles, flagged)
-    print(f"  {len(scans)} scans intersect the shorezone")
+    print(f"  {len(scans)} scans intersect the footprint")
     if not scans:
         return
     if len(scans) > 255:

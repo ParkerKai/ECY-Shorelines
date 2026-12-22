@@ -24,7 +24,7 @@ import os
 import geopandas as gpd
 
 from config import PHS_ECOSYSTEMS, BarrierConfig, LayerSpec
-from helpers import layer_spec_exists
+from helpers import clear_step_outputs, layer_spec_exists
 from part1_trim import trim_and_export
 from part2_transects import generate_transects
 from part3_barriers import find_barriers_and_export
@@ -41,9 +41,11 @@ DATUM_DIR = r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agen
 # Set a step to False to skip it. Skipped steps load their previous outputs from
 # the county output folder, so each enabled step needs the earlier steps to have
 # been run at least once.
-Run_step1_trim = True
-Run_step2_transects = True
-Run_step3_barriers = True
+
+# Note, need to run TransectTidalDatums.py after transects to generate the tidal datum layer.
+Run_step1_trim = False
+Run_step2_transects = False
+Run_step3_barriers = False
 Run_step4_hazards = True
 Run_step5_habitats = True
 Run_step6_squeeze = True
@@ -183,6 +185,20 @@ def main() -> None:
         # Run all processing stages for the configured county.
         # ---------------------------
         os.makedirs(out_dir, exist_ok=True)
+        # Start each enabled step from clean GeoPackages (no stale layers/versions).
+        for _step, _enabled in enumerate(
+            (
+                Run_step1_trim,
+                Run_step2_transects,
+                Run_step3_barriers,
+                Run_step4_hazards,
+                Run_step5_habitats,
+                Run_step6_squeeze,
+            ),
+            start=1,
+        ):
+            if _enabled:
+                clear_step_outputs(out_dir, _step)
         if Run_step1_trim:
             county_layers = trim_and_export(
                 county_name_lower=county,

@@ -30,6 +30,7 @@ from TideGaugeAnalysis_KingTidesExtreme import (
     KingTideDetector,
     ExtremeValueAnalyzer,
     plot_king_tide_levels,
+    plot_king_tide_levels_stacked,
     king_tide_metrics,
     plot_king_tide_metric_boxplots,
     plot_king_tide_metric_timeseries,
@@ -44,7 +45,7 @@ from STOFS_downloader import download_stofs_forecasts
 
 # Output directory for all results
 OUTPUT_DIR = Path(
-    r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Projects\Nowcasting\Figures"
+    r"C:\Users\kaip461\OneDrive - Washington State Executive Branch Agencies\Documents\Projects\Nowcasting\Figures\KingTide"
 )
 
 # Tide gauge to analyze (key of GAUGES)
@@ -85,8 +86,6 @@ STOFS_DOWNLOAD_SSCOFS = True  # Strait of San Juan de Fuca model
 STOFS_DOWNLOAD_STOFS3D = True  # STOFS-3D-Pacific model
 STOFS_SOURCE = "station"  # "station" (small, recommended) or "mesh" (nearest node)
 STOFS_VERIFY_SSL = False  # Set to True if behind firewall without SSL issues
-
-
 
 # ===============================================================================
 # STEP 1: SELECT TIDE GAUGE
@@ -249,12 +248,21 @@ metrics.to_csv(OUTPUT_DIR / f"{gauge_id}_king_tide_metrics.csv", index=False)
 # The upcoming winter is highlighted on the by-year plots but kept out of the boxplot sample
 for fig, suffix in [
     (
-        plot_king_tide_metric_boxplots(metrics[metrics["year"] < upcoming_year], datum),
+        plot_king_tide_metric_boxplots(
+            metrics[metrics["year"] < upcoming_year],
+            datum,
+            highlight=metrics[metrics["year"] == upcoming_year],
+            highlight_label=f"Winter {upcoming_year}-{upcoming_year + 1}",
+        ),
         "king_tide_metrics_boxplot",
     ),
     (
         plot_king_tide_metric_timeseries(metrics, datum, upcoming_year),
         "king_tide_metrics_timeseries",
+    ),
+    (
+        plot_king_tide_levels_stacked(metrics, datum, upcoming_year),
+        "king_tide_levels_stacked",
     ),
 ]:
     output_file = OUTPUT_DIR / f"{gauge_id}_{suffix}.png"
@@ -271,7 +279,7 @@ print(f"UPCOMING KING TIDES: WINTER {upcoming_year}-{upcoming_year + 1}")
 print("-" * 70)
 
 upcoming = upcoming_king_tides(king_tides, water_levels, metrics, upcoming_year)
-print(upcoming.round(3).to_string(index=False))
+print(upcoming.round({c: 3 for c in upcoming.select_dtypes("number").columns}).to_string(index=False))
 upcoming.to_csv(OUTPUT_DIR / f"{gauge_id}_upcoming_king_tides.csv", index=False)
 
 fig = plot_upcoming_winter(king_tides, water_levels, upcoming_year, datum)
@@ -300,15 +308,46 @@ print(f"Date range: {wl_series.index[0]} to {wl_series.index[-1]}")
 print("Selecting POT threshold and fitting GPD (ForwardStop)...")
 analyzer = ExtremeValueAnalyzer(wl_series, datum=load_gauge_datum(gauge_id))
 analyzer.run()
-print(f"  Threshold: {analyzer.threshold:.3f} m")
+print(f"  Threshold: {analyzer.threshold:.3f} ft")
 print(f"  Events per year: {analyzer.events_per_year:.2f} ({len(analyzer.events)} events)")
-print("\nReturn Level Estimates (m):")
+print("\nReturn Level Estimates (ft):")
 print(analyzer.return_levels().round(3))
+
+# Current winter (upcoming_year Oct - following Mar) maxima for the red dashed GPD lines
+winter = water_levels.loc[
+    pd.Timestamp(upcoming_year, 10, 1) : pd.Timestamp(upcoming_year + 1, 3, 31, 23, 59)
+]
+winter_label = f"Winter {upcoming_year}-{upcoming_year + 1}"
 
 # Plot GPD
 print("\nCreating GPD fit plot...")
-fig = analyzer.plot_gpd_fit()
+fig = analyzer.plot_gpd_fit(
+    metrics=metrics,
+    metric_col="max_wl",
+    current_max=winter["waterlevel"].max(),
+    current_label=f"{winter_label} observed max",
+)
 output_file = OUTPUT_DIR / f"{gauge_id}_gpd_fit.png"
+fig.savefig(output_file, dpi=150, bbox_inches="tight")
+print(f"Saved: {output_file}")
+plt.close(fig)
+
+# Same analysis on predicted tides (observed period), with king tide max predicted tides
+print("\nCreating predicted tide GPD fit plot...")
+tide_series = water_levels.loc[wl_series.index, "predicted_wl"].dropna()
+tide_analyzer = ExtremeValueAnalyzer(tide_series, datum=load_gauge_datum(gauge_id))
+tide_analyzer.run()
+print(f"  Tide threshold: {tide_analyzer.threshold:.3f} ft")
+print(tide_analyzer.return_levels().round(3))
+fig = tide_analyzer.plot_gpd_fit(
+    metrics=metrics,
+    metric_col="max_tide",
+    ylabel=f"Predicted tide (ft {datum})" if datum else "Predicted tide (ft)",
+    title="GPD Fit: Predicted Tidal Water Levels",
+    current_max=winter["predicted_wl"].max(),
+    current_label=f"{winter_label} predicted max",
+)
+output_file = OUTPUT_DIR / f"{gauge_id}_gpd_fit_tide.png"
 fig.savefig(output_file, dpi=150, bbox_inches="tight")
 print(f"Saved: {output_file}")
 plt.close(fig)
@@ -323,12 +362,12 @@ print("=" * 70)
 print(f"\nAll outputs saved to: {OUTPUT_DIR}")
 print("\nGenerated files:")
 print(f"  - {gauge_id}_king_tide_timing.png")
-print(f"  - {gauge_id}_king_tide_levels.png")
+print(f"  - {gauge_id}_king_tide_levels.png / _king_tide_levels_stacked.png")
 print(f"  - {gauge_id}_king_tide_metrics_boxplot.png")
 print(f"  - {gauge_id}_king_tide_metrics_timeseries.png")
 print(f"  - {gauge_id}_king_tide_metrics.csv")
 print(f"  - {gauge_id}_upcoming_king_tides.png / .csv")
-print(f"  - {gauge_id}_gpd_fit.png")
+print(f"  - {gauge_id}_gpd_fit.png / _gpd_fit_tide.png")
 
 if DOWNLOAD_STOFS and stofs_result:
     print("\nDownloaded STOFS Forecasts:")

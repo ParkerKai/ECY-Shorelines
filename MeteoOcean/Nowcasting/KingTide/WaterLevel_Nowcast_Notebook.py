@@ -76,7 +76,7 @@ OUTPUT_DIR = Path(
 )
 
 # Tide gauge to analyze (key of GAUGES)
-GAUGE_ID = "9444090"  # 
+GAUGE_ID = "9449424"  # 
 
 # NOAA tide gauges (gauge_id: name)
 # Coordinates will be loaded from metadata files
@@ -101,7 +101,7 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # ===============================================================================
 
 # Download STOFS forecasts? (SSCOFS and STOFS3D water level predictions)
-DOWNLOAD_STOFS = False
+DOWNLOAD_STOFS = True
 
 # Output directory for forecast data (None uses NOAA default: D:\Data\WL_Forecast)
 STOFS_OUTPUT_DIR = Path(
@@ -120,8 +120,8 @@ STOFS_VERIFY_SSL = False  # Set to True if behind firewall without SSL issues
 
 # Define the period for detailed timeseries and boxplot analysis
 # Format: YYYY-MM-DD
-ANALYSIS_START_DATE = "2026-11-25"  # Start of analysis period
-ANALYSIS_END_DATE = "2026-11-30"    # End of analysis period
+ANALYSIS_START_DATE = "2026-12-20"  # Start of analysis period
+ANALYSIS_END_DATE = "2026-12-25"    # End of analysis period
 
 # ===============================================================================
 # STEP 1: SELECT TIDE GAUGE
@@ -171,15 +171,8 @@ except Exception as e:
 print("\nSupplementing archive with preliminary 6-min data and future predictions...")
 datum = load_gauge_datum(gauge_id)
 logging.basicConfig(level=logging.INFO, format="%(message)s")
-water_levels = supplement_tide_gauge_data(gauge_id, water_levels, datum)
-
-# Convert all water level data from meters to feet (done after supplementing,
-# since the supplement step computes NTR in meters)
-M_TO_FT = 3.28084
-for _col in ["waterlevel", "predicted_wl", "ntr"]:
-    if _col in water_levels.columns:
-        water_levels[_col] = water_levels[_col] * M_TO_FT
-print("Water level data converted to feet")
+water_levels = supplement_tide_gauge_data(gauge_id, water_levels, datum)  # already in feet
+M_TO_FT = 3.28084  # STOFS forecasts are in meters
 upcoming_year = upcoming_winter_year(date.today())
 print(f"Data now run from {water_levels.index[0]} to {water_levels.index[-1]}")
 print(f"Last observation: {water_levels['waterlevel'].dropna().index[-1]}")

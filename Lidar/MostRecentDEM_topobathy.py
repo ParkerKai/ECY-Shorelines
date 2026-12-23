@@ -5,8 +5,9 @@ county, inside the footprint), but lidar only images the land and the sea
 surface, so the intertidal transition is patched with the USGS CoNED topobathy
 DEMs (PugetSound, StraitJuanDeFuca, WestCoast; metres NAVD88).
 
-The footprint is the shorezone region plus connected land below a smoothed ~10 m
-contour of the CoNED DEMs (MostRecentDEM.build_footprint); saved as
+The footprint is the shorezone region plus land below the 10 m contour of the
+CoNED DEMs that connects to it without crossing the contour
+(MostRecentDEM.build_footprint, which sets the contour parameters); saved as
 <region>_footprint.gpkg.
 
 Patching rule, per output pixel:
@@ -106,8 +107,8 @@ from TransectShorelineChangeContour import (
 
 gdal.UseExceptions()
 
-OUT_ROOT = Path(r"D:\Data\Lidar_MostRecentDEM_topobathy")
-TMP_ROOT = Path(r"D:\Data\Lidar\_mostrecent_topobathy_tmp")
+OUT_ROOT = Path(r"D:\Data\DEM\Lidar_MostRecentDEM_topobathy")
+TMP_ROOT = Path(r"D:\temp\_mostrecent_topobathy_tmp")
 
 # CoNED DEMs in priority order (first wins where they overlap): name -> tif glob
 # patterns under CONED_ROOT.
@@ -528,7 +529,7 @@ def coned_footprint_sources(work):
     """Per-product CoNED VRTs, lowest priority first so higher priority overwrites."""
     srcs = []
     for name, pattern in reversed(list(COARSE_DEMS.items())):
-        files = sorted(CONED_ROOT.glob(pattern))
+        files = sorted(p for p in CONED_ROOT.glob(pattern) if " (" not in p.name)
         if files:
             vrt = work / f"coned_{name}_footprint.vrt"
             gdal.BuildVRT(str(vrt), [str(p) for p in files])

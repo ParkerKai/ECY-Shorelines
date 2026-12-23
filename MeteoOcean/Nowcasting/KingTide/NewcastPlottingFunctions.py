@@ -23,6 +23,7 @@ def plot_gpd_fit_with_forecast(
     gauge_max_wl: float,
     sscofs_max_wl: Optional[float] = None,
     stofs3d_max_wl: Optional[float] = None,
+    petss_max_wl: Optional[float] = None,
     datum: str = "",
 ) -> plt.Figure:
     """
@@ -50,7 +51,8 @@ def plot_gpd_fit_with_forecast(
     fig, ax = plt.subplots(figsize=(11, 6.5))
     markers = [("Gauge", gauge_max_wl, "red"),
                ("SSCOFS", sscofs_max_wl, "green"),
-               ("STOFS-3D", stofs3d_max_wl, "orange")]
+               ("STOFS-3D", stofs3d_max_wl, "orange"),
+               ("P-ETSS", petss_max_wl, "purple")]
     _draw_gpd_panel(
         ax, analyzer, markers,
         ylabel=f"Water level (ft {datum})" if datum else "Water level (ft)",
@@ -163,8 +165,10 @@ def _draw_gpd_panel(ax, analyzer, markers, ylabel: str, title: str) -> None:
 
     # Guide lines run only from the axes (left / bottom) to the intersection point
     for name, wl, color, rp in markers:
-        ax.hlines(wl, x_left, rp, color=color, ls="--", lw=1.5, alpha=0.7)
-        ax.vlines(rp, y_bottom, wl, color=color, ls="--", lw=1.5, alpha=0.7)
+        # Start far beyond the axes (clipped) so the lines reach the axes edges even when
+        # shared x-limits are widened afterwards
+        ax.hlines(wl, 1e-6, rp, color=color, ls="--", lw=1.5, alpha=0.7)
+        ax.vlines(rp, -1e6, wl, color=color, ls="--", lw=1.5, alpha=0.7)
         ax.plot([], [], color=color, ls="--", lw=1.5,
                 label=f"{name} Max: {wl:.2f} ft ({rp:.1f}-yr event)")
 
@@ -289,6 +293,7 @@ def plot_timeseries_3axis(
     water_levels: pd.DataFrame,
     sscofs_water_level: Optional[pd.Series] = None,
     stofs3d_water_level: Optional[pd.Series] = None,
+    petss: Optional[pd.DataFrame] = None,
     datum: str = "",
     start_date: Optional[pd.Timestamp] = None,
     end_date: Optional[pd.Timestamp] = None,
@@ -305,6 +310,8 @@ def plot_timeseries_3axis(
         SSCOFS forecast water level to overlay
     stofs3d_water_level : pd.Series, optional
         STOFS-3D forecast water level to overlay
+    petss : pd.DataFrame, optional
+        P-ETSS forecast in feet with columns twl, twl_p10, twl_p90, surge, surge_p10, surge_p90
     datum : str
         Vertical datum reference
     start_date : pd.Timestamp, optional
@@ -343,17 +350,26 @@ def plot_timeseries_3axis(
             (stofs3d_water_level.index <= end_date)
         ].copy()
     
+    petss_subset = None
+    if petss is not None:
+        petss_subset = petss[(petss.index >= start_date) & (petss.index <= end_date)]
+
     # Create figure with 3 subplots
     fig = plt.figure(figsize=(14, 10))
     gs = GridSpec(3, 1, figure=fig, hspace=0.2)
     
     # Axis 1: Water Level
     ax1 = fig.add_subplot(gs[0])
-    ax1.plot(subset.index, subset['waterlevel'], 'b-', lw=1.5, label='Observed', alpha=0.8)
+    ax1.plot(subset.index, subset['waterlevel'], 'k-', lw=1.5, label='Observed', alpha=0.8)
     if sscofs_subset is not None:
         ax1.plot(sscofs_subset.index, sscofs_subset, 'r-', lw=1.5, label='SSCOFS Forecast', alpha=0.7)
     if stofs3d_subset is not None:
         ax1.plot(stofs3d_subset.index, stofs3d_subset, 'orange', lw=1.5, label='STOFS-3D Forecast', alpha=0.7)
+    if petss_subset is not None:
+        tw = petss_subset.dropna(subset=['twl'])
+        ax1.fill_between(tw.index, tw['twl_p90'], tw['twl_p10'], color='purple', alpha=0.2,
+                         label='P-ETSS 10-90% range')
+        ax1.plot(tw.index, tw['twl'], 'purple', lw=1.5, label='P-ETSS Forecast', alpha=0.8)
     ax1.set_ylabel(f'Water Level (ft {datum})' if datum else 'Water Level (ft)', fontsize=10)
     ax1.set_title(f'Water Level Timeseries {title_suffix}', fontweight='bold', fontsize=11)
     ax1.legend(fontsize=9, loc='upper left')
@@ -362,7 +378,11 @@ def plot_timeseries_3axis(
     
     # Axis 2: Astronomical Tides
     ax2 = fig.add_subplot(gs[1], sharex=ax1)
-    ax2.plot(subset.index, subset['predicted_wl'], 'g-', lw=1.5, label='Predicted Tide')
+    ax2.plot(subset.index, subset['predicted_wl'], 'k-', lw=1.5, label='NOAA Predicted Tide')
+    if petss_subset is not None and {'twl', 'surge'}.issubset(petss_subset.columns):
+        # P-ETSS tide = total water level minus surge
+        pt = (petss_subset['twl'] - petss_subset['surge']).dropna()
+        ax2.plot(pt.index, pt, 'purple', lw=1.5, label='P-ETSS Tide', alpha=0.8)
     ax2.set_ylabel(f'Tide (ft {datum})' if datum else 'Tide (ft)', fontsize=10)
     ax2.set_title('Astronomical Tides', fontweight='bold', fontsize=11)
     ax2.legend(fontsize=9, loc='upper left')
@@ -371,7 +391,7 @@ def plot_timeseries_3axis(
     
     # Axis 3: Non-Tidal Residual (NTR)
     ax3 = fig.add_subplot(gs[2], sharex=ax1)
-    ax3.plot(subset.index, subset['ntr'], 'orange', lw=1.5, label='Observed NTR', alpha=0.8)
+    ax3.plot(subset.index, subset['ntr'], 'k-', lw=1.5, label='Observed NTR', alpha=0.8)
     
     # Calculate SSCOFS NTR if forecast available
     if sscofs_subset is not None and 'predicted_wl' in subset.columns:
@@ -387,8 +407,14 @@ def plot_timeseries_3axis(
         common_idx = stofs3d_subset.index.intersection(subset.index)
         if len(common_idx) > 0:
             stofs3d_ntr = stofs3d_subset.loc[common_idx] - subset.loc[common_idx, 'predicted_wl']
-            ax3.plot(common_idx, stofs3d_ntr, 'orange', lw=1.5, label='STOFS-3D NTR', alpha=0.7, linestyle='--')
+            ax3.plot(common_idx, stofs3d_ntr, 'orange', lw=1.5, label='STOFS-3D NTR', alpha=0.7)
     
+    if petss_subset is not None:
+        sg = petss_subset.dropna(subset=['surge'])
+        ax3.fill_between(sg.index, sg['surge_p90'], sg['surge_p10'], color='purple', alpha=0.2,
+                         label='P-ETSS surge 10-90% range')
+        ax3.plot(sg.index, sg['surge'], 'purple', lw=1.5, label='P-ETSS surge', alpha=0.8)
+
     ax3.axhline(0, color='k', ls='--', lw=0.5, alpha=0.5)
     ax3.set_xlabel('Date', fontsize=10)
     ax3.set_ylabel('NTR (ft)', fontsize=10)
@@ -486,6 +512,7 @@ def plot_dual_violin_plots(
     datum: str = "",
     metric_name: str = "Water Level",
     annual_maxima: Optional[pd.Series] = None,
+    forecast_max: Optional[float] = None,
 ) -> plt.Figure:
     """
     Side-by-side violin plots for King Tides, POT exceedances and (optionally)
@@ -505,11 +532,13 @@ def plot_dual_violin_plots(
         Display name for metric
     annual_maxima : pd.Series, optional
         Annual maximum for each July-June year
+    forecast_max : float, optional
+        Maximum across all forecast models         (shown as a purple line)
     
-    Returns
-    -------
-    plt.Figure
-        Figure with side-by-side violin plots and user period marker
+            Returns
+            -------
+            plt.Figure
+                Figure with side-by-side violin plots and user period marker
     """
     fig, ax = plt.subplots(figsize=(10 if annual_maxima is None else 12, 6))
     
@@ -541,8 +570,9 @@ def plot_dual_violin_plots(
     # Dashed horizontal line for user-specified period max (across both violins)
     ax.axhline(user_period_max, color='k', ls='--', lw=2,
                label=f'User Period Max: {user_period_max:.2f} ft', zorder=5)
-    
-    # Statistics
+    if forecast_max is not None and np.isfinite(forecast_max):
+        ax.axhline(forecast_max, color='purple', ls='--', lw=2,
+                   label=f'Forecast Max: {forecast_max:.2f} ft', zorder=5)
     title_names = ", ".join(g[0] for g in groups)
     
     ax.set_ylabel(f'{metric_name} (ft {datum})' if datum else f'{metric_name} (ft)', fontsize=11)

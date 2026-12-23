@@ -46,6 +46,47 @@ def load_gauge_datum(gauge_id: str) -> str:
     return ""
 
 
+def load_gauge_datums(gauge_id: str) -> dict:
+    """Read the datums_*_<id>.json sidecar ({} if unavailable); values are metres."""
+    folder = TIDE_GAUGE_ARCHIVE / f"NOAA_TG_{gauge_id}"
+    for f in folder.glob(f"datums_*_{gauge_id}.json"):
+        with open(f) as fh:
+            return json.load(fh)
+    return {}
+
+
+def load_gauge_vdatums(gauge_id: str) -> dict:
+    """Read the Vdatum_datums_*_<id>.json sidecar (VDatum-derived datums, {} if unavailable); metres."""
+    folder = TIDE_GAUGE_ARCHIVE / f"NOAA_TG_{gauge_id}"
+    for f in folder.glob(f"Vdatum_datums_*_{gauge_id}.json"):
+        with open(f) as fh:
+            return json.load(fh)
+    return {}
+
+
+def datum_offset_m(
+    datums: dict, from_datum: str, to_datum: str, vdatums: dict | None = None
+) -> tuple[float, str]:
+    """
+    Metres to ADD to a level referenced to from_datum to reference it to to_datum, and the source used.
+
+    level_to = level_from + elev(from_datum) - elev(to_datum), with both elevations taken from one
+    reference frame: the NOAA datums sidecar (value_STND) when it has both datums, otherwise the
+    VDatum sidecar (value_NAVD88). Frames are never mixed.
+    """
+    if from_datum == to_datum:
+        return 0.0, "same datum"
+    for table_src, key, label in ((datums, "value_STND", "datums file"),
+                                  (vdatums or {}, "value_NAVD88", "VDatum file")):
+        table = table_src.get("datums", {})
+        if from_datum in table and to_datum in table:
+            return float(table[from_datum][key] - table[to_datum][key]), label
+    raise KeyError(
+        f"Cannot convert {from_datum} -> {to_datum}: both must be in the datums file "
+        f"({list(datums.get('datums', {}))}) or the VDatum file ({list((vdatums or {}).get('datums', {}))})"
+    )
+
+
 def load_gauge_coordinates(gauge_id: str) -> tuple[float, float] | None:
     """
     Load gauge latitude and longitude from metadata.

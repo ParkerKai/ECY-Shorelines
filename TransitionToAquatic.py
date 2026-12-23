@@ -20,7 +20,9 @@ the jurisdiction distance and DEM_MARGIN_M, limited to the DEM coverage and the
 OpenWater polygons, and clipped to the county boundary, so the zones are bounded by
 elevation rather than the barrier region. "County" below means this extent.
 
-Contour pieces shorter than MIN_CONTOUR_LEN_M are dropped. Each county is written to
+Contour pieces shorter than MIN_CONTOUR_LEN_M are dropped. Line layers keep only the
+pieces on the edge of their own zone polygon (within 2 DEM cells), so lines not
+connected to the OpenWater polygons are removed. Each county is written to
 its own GeoPackage, OUT_DIR / <region>_TransitionToAquatic.gpkg, with one line layer per
 line type, plus slr_used: points every SLR_OUTPUT_SPACING_M along the current MHHW line
 with the SLR (ft and m) applied there and the MHHW and OHW datums (NAVD88, ft and m)
@@ -29,8 +31,8 @@ under MIN_POLY_AREA_M2 dropped):
 
   <line>_zone                  strip between each line and the edge of the OpenWater
                                polygons (WSubClass = OpenWater), seaward of the line
-  ohw_to_future_ohw            between the current OHW line (seaward) and the future
-                               OHW line (landward)
+  change_ohw                   future_ohw_zone minus ohw_zone: the part of the future
+                               OHW zone landward of the current OHW line
   current_shoreline_jurisdiction  ohw_zone buffered by 200 ft, minus the OpenWater
                                polygons (so it runs from 200 ft landward of the OHW
                                line to the landward edge of the surface water)
@@ -99,7 +101,7 @@ from TransectShorelineChangeContour import (
 gdal.UseExceptions()
 
 # Most-recent-lidar DEMs from Lidar/MostRecentDEM.py: <region>_dem.tif, metres NAVD88.
-DEM_ROOT = Path(r"D:\Data\Lidar_MostRecentDEM")
+DEM_ROOT = Path(r"D:\Data\DEM\Lidar_MostRecentDEM")
 DEM_RES_M = 1.0
 # Residual (m) given to DEM gaps inside the analysis extent when building the zones,
 # so gaps count as seaward and the contours close around them.
@@ -210,7 +212,9 @@ def analysis_extent(region, barrier, src_dem, mhhw_interp, slr_interp, work):
     cov = polygonize(ok, transform)
     if len(cov):
         cov = shapely.polygons(shapely.get_exterior_ring(cov))
-    coverage = shapely.buffer(shapely.union_all(cov), SCREEN_RES_M)
+    # Pulled in by a screen cell so the extent edge never leaves a band of no-data,
+    # which the zones would otherwise treat as seaward.
+    coverage = shapely.buffer(shapely.union_all(cov), -SCREEN_RES_M)
     water = load_openwater(county)
     if water is not None:
         coverage = shapely.union(coverage, water)
@@ -375,18 +379,6 @@ def seaward_to_openwater(lines, residual_path, level, county, water):
     return keep
 
 
-def ohw_band(ohw, future_ohw, paths, level, county):
-    """Faces landward of the current OHW line and seaward of the future one."""
-    polys = faces(list(ohw) + list(future_ohw), county)
-    if len(polys) == 0:
-        return []
-    pts = shapely.point_on_surface(polys)
-    cur = sample(paths["current"], pts)
-    fut = sample(paths["future"], pts)
-    ok = (cur >= level) & (fut < level) & ~np.isclose(cur, NODATA) & ~np.isclose(fut, NODATA)
-    return list(polys[ok])
-
-
 def zone_buffer(zone, water, county):
     """Zone polygons buffered by the jurisdiction distance, minus OpenWater, in the county.
 
@@ -462,15 +454,63 @@ def write_polygon_layers(region, contours, residual_paths, county, local_path):
             region, f"{name}_zone", zones[name], surface == "future", local_path
         )
 
-    level = LEVELS_M["ohw"][1]
-    ohw = line_geoms(contours, "current", LEVELS_M["ohw"][1])
-    future_ohw = line_geoms(contours, "future", LEVELS_M["future_ohw"][1])
-    band = ohw_band(ohw, future_ohw, residual_paths, level, county)
-    write_polygons(region, "ohw_to_future_ohw", band, True, local_path)
+    # Part of the future OHW zone beyond the current one, so it is connected to the
+    # OpenWater edge by construction.
+    if len(zones["future_ohw"]):
+        future = shapely.union_all(np.array(zones["future_ohw"], dtype=object))
+        if len(zones["ohw"]):
+            future = shapely.difference(
+                future, shapely.union_all(np.array(zones["ohw"], dtype=object))
+            )
+        write_polygons(region, "change_ohw", [future], True, local_path)
     juris = jurisdictions(zones["ohw"], zones["future_ohw"], water, county)
     write_polygons(region, "current_shoreline_jurisdiction", [juris[0]], False, local_path)
     write_polygons(region, "future_shoreline_jurisdiction", [juris[1]], True, local_path)
     write_polygons(region, "change_shoreline_jurisdiction", [juris[2]], True, local_path)
+    return zones
+
+
+def trim_to_zones(contours, zones):
+    """Line pieces on the edge of their own zone; lines not connected to the water drop out."""
+    keep = []
+    for (surface, level), name in zip(LEVELS_M.values(), LEVELS_M):
+        sel = contours[
+            (contours["surface"] == surface) & np.isclose(contours["level"], level, atol=1e-4)
+        ]
+        parts = explode(zones.get(name, []))
+        if sel.empty or not parts:
+            continue
+        trimmed = sel.explode(index_parts=False).reset_index(drop=True)
+        trimmed["geometry"] = trim_lines(trimmed.geometry.to_numpy(), parts)
+        keep.append(trimmed[~trimmed.geometry.is_empty])
+    return pd.concat(keep, ignore_index=True) if keep else contours.iloc[:0]
+
+
+def trim_lines(lines, zone_parts, tol=2 * DEM_RES_M):
+    """Keep the segments of each line whose midpoint is within tol of the zone edge.
+
+    Segment tests are much faster than intersecting with a buffer of the (very
+    detailed) zone edge.
+    """
+    def segments(geoms):
+        xy, idx = shapely.get_coordinates(geoms, return_index=True)
+        ok = idx[1:] == idx[:-1]
+        return xy[:-1][ok], xy[1:][ok], idx[:-1][ok]
+
+    edge = shapely.get_parts(shapely.boundary(np.array(zone_parts, dtype=object)))
+    a, b, _ = segments(edge)
+    tree = shapely.STRtree(shapely.linestrings(np.stack([a, b], axis=1)))
+    p, q, idx = segments(lines)
+    mids = shapely.points((p + q) / 2)
+    hit = np.zeros(len(mids), dtype=bool)
+    hit[tree.query(mids, predicate="dwithin", distance=tol)[0]] = True
+    out = [shapely.LineString() for _ in lines]
+    kept = np.nonzero(hit)[0]
+    for i in np.unique(idx[kept]):
+        sel = kept[idx[kept] == i]
+        segs = shapely.linestrings(np.stack([p[sel], q[sel]], axis=1))
+        out[i] = shapely.line_merge(shapely.multilinestrings(segs))
+    return np.array(out, dtype=object)
 
 
 def replace_gpkg(src, dst):
@@ -546,8 +586,9 @@ def process_region(region, slr_segments):
         clipped = contours.copy()
         clipped["geometry"] = shapely.intersection(contours.geometry.to_numpy(), county)
         clipped = clipped[~clipped.geometry.is_empty]
+        zones = write_polygon_layers(region, face_contours, filled, county, local_path)
+        clipped = trim_to_zones(clipped, zones)
         write_layers(region, clipped, local_path)
-        write_polygon_layers(region, face_contours, filled, county, local_path)
         write_slr_used(clipped, slr_interp, slr_segments, bases, local_path)
         OUT_DIR.mkdir(parents=True, exist_ok=True)
         replace_gpkg(local_path, out_path)

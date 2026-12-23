@@ -7,8 +7,8 @@ not cover. Scans flagged "Flag Drop" in the uncertainty Excel file are skipped,
 as in TransectShorelineChangeContour.py.
 
 The footprint is the barrier_region (shorezone) polygon plus any adjoining land
-below a smoothed ~10 m (NAVD88) contour taken from the rough county DEMs in
-COUNTY_DEM_ROOT (see build_footprint); it is also saved
+below the 10 m (NAVD88) contour of the CoNED DEMs in CONED_ROOT (priority
+WestCoast, StraitJuanDeFuca, PugetSound; see build_footprint); it is also saved
 as <region>_footprint.gpkg.
 
 How it runs:
@@ -37,6 +37,7 @@ Run from a terminal (worker processes must import this module):
 import shutil
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from functools import lru_cache
 from pathlib import Path
 
 import geopandas as gpd
@@ -63,8 +64,8 @@ from TransectShorelineChangeContour import (
 
 gdal.UseExceptions()
 
-OUT_ROOT = Path(r"D:\Data\Lidar_MostRecentDEM")
-TMP_ROOT = Path(r"D:\Data\Lidar\_mostrecent_tmp")
+OUT_ROOT = Path(r"D:\Data\DEM\Lidar_MostRecentDEM")
+TMP_ROOT = Path(r"D:\temp\_mostrecent_tmp")
 
 N_WORKERS = 12
 
@@ -76,14 +77,19 @@ TILE = 512
 # Approximate cell size (m) of the scan-coverage polygons.
 COVERAGE_RES_M = 5.0
 
-# Landward bound: smoothed contour from the rough county DEMs (metres, NAVD88).
-COUNTY_DEM_ROOT = Path(r"D:\Data\DEM\DEM_ByCounty")
+# Landward bound: contour from the 1 m CoNED topobathy DEMs (metres, NAVD88).
+CONED_ROOT = Path(r"D:\Data\DEM\Coned")
+CONED_PRIORITY = ["WestCoast", "StraitJuanDeFuca", "PugetSound"]  # highest first
+COUNTY_SHP = Path(r"D:\Data\GIS_general\CountyBounds.shp")
+COUNTY_FIELD = "COUNTY_NM"  # the footprint is clipped to this county
 CONTOUR_Z_M = 10.0
-CONTOUR_RES_M = 15.0  # working grid, close to the county DEM's ~13.7 m cells
-CONTOUR_SMOOTH_M = 50.0  # gaussian sigma applied to the DEM before contouring
-LANDWARD_MAX_M = 1500.0  # the footprint never reaches farther than this from the region
-LAND_Z_M = 0.25  # county DEM is 0 over water; above this counts as land
-MIN_PATCH_M2 = 20000.0  # drop isolated high/low patches smaller than this
+CONTOUR_RES_M = 10.0  # working grid; GDAL reads the CoNED overviews
+CONTOUR_SMOOTH_M = 0.0  # gaussian sigma on the DEM before contouring (shifts the edge; 0 = off)
+EDGE_SMOOTH_M = 15.0  # gaussian sigma on the footprint mask to smooth its edge
+LANDWARD_MAX_M = 5000.0  # the footprint never reaches farther than this from the region
+LAND_Z_M = 0.25  # CoNED is topobathy (water < 0); above this counts as land
+MIN_PATCH_M2 = 5000.0  # ignore isolated high/low patches smaller than this
+MAX_HOLE_M2 = 100000.0  # holes smaller than this inside the footprint are filled
 
 GDAL_CACHE_MB = 1024
 CREATION = ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=YES", "NUM_THREADS=ALL_CPUS"]
@@ -92,27 +98,72 @@ CREATION = ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=YES", "NUM_THREADS=ALL_CPU
 #################### Landward bound (smoothed contour) ######################
 
 
-def county_dem_path(region):
-    return COUNTY_DEM_ROOT / f"{region.replace('_', '')}_dem"
+@lru_cache(maxsize=1)
+def coned_sources():
+    """CoNED DEM files in drawing order: later files overwrite earlier ones.
+
+    Priority where they overlap is WestCoast > StraitJuanDeFuca > PugetSound, so
+    the lowest priority is listed first. Each entry is (path, (minx, miny, maxx, maxy)).
+    """
+    files = []
+    for sub in CONED_PRIORITY[::-1]:
+        found = sorted(
+            p
+            for p in (CONED_ROOT / sub).glob("*.tif")
+            if " (" not in p.name  # skip duplicate copies such as "name (1).tif"
+        )
+        files.extend(found)
+    out = []
+    for p in files:
+        ds = gdal.Open(str(p))
+        gt = ds.GetGeoTransform()
+        out.append(
+            (
+                str(p),
+                (
+                    gt[0],
+                    gt[3] + gt[5] * ds.RasterYSize,
+                    gt[0] + gt[1] * ds.RasterXSize,
+                    gt[3],
+                ),
+            )
+        )
+        ds = None
+    return out
+
+
+def coned_files_for(bounds):
+    """CoNED files overlapping bounds, in drawing order (highest priority last)."""
+    minx, miny, maxx, maxy = bounds
+    return [
+        p
+        for p, b in coned_sources()
+        if b[0] < maxx and b[2] > minx and b[1] < maxy and b[3] > miny
+    ]
 
 
 def build_footprint(region, region_geom, dem_src=None):
-    """Region geometry plus adjoining land below the smoothed CONTOUR_Z_M contour.
+    """Region geometry plus adjoining land below the CONTOUR_Z_M contour.
 
-    dem_src is the rough DEM to contour (gdal path or dataset; default the county
-    DEM of the region).
+    dem_src is the DEM to contour (gdal path, dataset or list of them; default
+    the CoNED DEMs overlapping the region).
 
-    The region is kept whole; land within LANDWARD_MAX_M of it that lies below the
-    contour is added. The county DEM is rough (water = 0), so it is smoothed
-    before the contour is taken.
+    The region is kept whole. Land within LANDWARD_MAX_M of it is added when it is
+    below the contour and connected to the region through ground that is itself
+    below the contour, so the footprint stops at the CONTOUR_Z_M line instead of
+    at a smoothing artefact or an arbitrary distance.
     """
     reach = region_geom.buffer(LANDWARD_MAX_M)
     minx, miny, maxx, maxy = snap_bounds(reach.bounds, CONTOUR_RES_M)
     width = int(round((maxx - minx) / CONTOUR_RES_M))
     height = int(round((maxy - miny) / CONTOUR_RES_M))
+    if dem_src is None:
+        dem_src = coned_files_for((minx, miny, maxx, maxy))
+        if not dem_src:
+            raise ValueError(f"no CoNED DEM covers {region}")
     src = gdal.Warp(
         "",
-        dem_src if dem_src is not None else str(county_dem_path(region)),
+        dem_src,
         options=gdal.WarpOptions(
             format="MEM",
             dstSRS=OUTPUT_CRS,
@@ -126,37 +177,85 @@ def build_footprint(region, region_geom, dem_src=None):
     )
     z = src.GetRasterBand(1).ReadAsArray().astype("float32")
     src = None
-    z[(z == NODATA) | ~np.isfinite(z) | (z > 1e30)] = 0.0
-    z = gaussian_filter(z, CONTOUR_SMOOTH_M / CONTOUR_RES_M)
+    # No data (outside CoNED coverage) is treated as water, i.e. not land.
+    z[(z == NODATA) | ~np.isfinite(z) | (np.abs(z) > 1e5)] = -1.0
+    if CONTOUR_SMOOTH_M > 0:
+        z = gaussian_filter(z, CONTOUR_SMOOTH_M / CONTOUR_RES_M)
 
     transform = rasterio.transform.from_origin(minx, maxy, CONTOUR_RES_M, CONTOUR_RES_M)
     cell = CONTOUR_RES_M**2
+    min_cells = MIN_PATCH_M2 / cell
 
-    def to_geom(mask):
-        polys = [
-            shapely.geometry.shape(g)
-            for g, v in rasterio.features.shapes(
-                mask.astype("uint8"), mask=mask, transform=transform
-            )
-        ]
-        return shapely.union_all(polys) if polys else shapely.Polygon()
+    def burn(geom):
+        return rasterize(
+            [geom], out_shape=z.shape, transform=transform, dtype="uint8"
+        ).astype(bool)
 
-    high = remove_small(z > CONTOUR_Z_M, MIN_PATCH_M2 / cell)
-    high = ~remove_small(~high, MIN_PATCH_M2 / cell)
-    high_geom = to_geom(high)
-    land_geom = to_geom(z > LAND_Z_M)
-    added = shapely.make_valid(
-        reach.intersection(land_geom).difference(high_geom).difference(region_geom)
-    )
-    # Keep only pieces sharing an edge with the region: no slivers or detached areas.
-    parts = [
-        g
-        for g in getattr(added, "geoms", [added])
-        if g.geom_type == "Polygon"
-        and g.area >= MIN_PATCH_M2
-        and g.boundary.intersection(region_geom).length >= CONTOUR_RES_M
+    region_mask = burn(region_geom)
+    reach_mask = burn(reach)
+
+    # Ground above the contour, ignoring small bumps and filling small hollows.
+    high = remove_small(z > CONTOUR_Z_M, min_cells)
+    high = ~remove_small(~high, min_cells)
+    lowland = (z > LAND_Z_M) & ~high & reach_mask
+
+    # Keep only lowland connected to the region without crossing the contour.
+    labels, _ = label(lowland | region_mask)
+    seeds = np.unique(labels[region_mask])
+    seeds = seeds[seeds > 0]
+    # Region pixels stay in the mask so the raster polygons overlap the region
+    # boundary instead of leaving gaps along its diagonal edges.
+    added = np.isin(labels, seeds) & lowland
+    added = remove_small(added, min_cells)
+    if EDGE_SMOOTH_M > 0:
+        # Smooth the mask, not the elevations: the edge stays on the contour.
+        added = gaussian_filter(added.astype("float32"), EDGE_SMOOTH_M / CONTOUR_RES_M) > 0.5
+
+    polys = [
+        shapely.geometry.shape(g)
+        for g, _v in rasterio.features.shapes(
+            added.astype("uint8"), mask=added, transform=transform
+        )
     ]
-    return shapely.make_valid(shapely.union_all([region_geom, *parts]))
+    footprint = shapely.make_valid(shapely.union_all([region_geom, *polys]))
+    # Morphological closing removes the slivers and triangles left at the seam
+    # between the region polygon and the stair-stepped contour polygons.
+    close = 2 * CONTOUR_RES_M
+    footprint = footprint.buffer(close).buffer(-close)
+    footprint = fill_small_holes(footprint, MAX_HOLE_M2)
+    county = load_county_geometry(region)
+    return shapely.make_valid(footprint.intersection(county))
+
+
+def fill_small_holes(geom, max_area):
+    """Fill interior rings smaller than max_area (ponds, seam gaps) in a (Multi)Polygon."""
+    polys = [
+        shapely.Polygon(
+            p.exterior, [r for r in p.interiors if shapely.Polygon(r).area >= max_area]
+        )
+        for p in getattr(geom, "geoms", [geom])
+        if p.geom_type == "Polygon"
+    ]
+    return shapely.union_all(polys)
+
+
+def county_name(region):
+    """Region key such as 'san_juan' -> 'San Juan' (matched without case/spacing)."""
+    return region.replace("_", " ").title()
+
+
+@lru_cache(maxsize=None)
+def load_county_geometry(region):
+    """County polygon (OUTPUT_CRS) from COUNTY_SHP, selected by COUNTY_NM."""
+    gdf = pyogrio.read_dataframe(COUNTY_SHP).to_crs(OUTPUT_CRS)
+
+    def clean(s):
+        return "".join(ch for ch in str(s).lower() if ch.isalnum())
+
+    hit = gdf[gdf[COUNTY_FIELD].map(clean) == clean(county_name(region))]
+    if hit.empty:
+        raise ValueError(f"no county named like {region!r} in {COUNTY_SHP}")
+    return shapely.make_valid(hit.geometry.union_all())
 
 
 def remove_small(mask, min_cells):

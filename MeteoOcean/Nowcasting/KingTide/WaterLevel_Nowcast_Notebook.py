@@ -25,6 +25,9 @@ from TideGauge_helpers import (
     upcoming_winter_year,
     load_tide_gauge_data,
     load_gauge_datum,
+    load_gauge_datums,
+    load_gauge_vdatums,
+    datum_offset_m,
     load_gauge_coordinates,
     extract_predicted_tides,
     calculate_ntr,
@@ -41,7 +44,7 @@ from TideGaugeAnalysis_KingTidesExtreme import (
     upcoming_king_tides,
     plot_upcoming_winter,
 )
-from STOFS_downloader import download_stofs_forecasts
+from STOFS_downloader import download_stofs_forecasts, download_petss_forecast, estimate_model_offset_m
 from NewcastPlottingFunctions import (
     plot_gpd_fit_with_forecast,
     plot_gpd_fit_three_panel,
@@ -114,6 +117,10 @@ STOFS_DOWNLOAD_STOFS3D = True  # STOFS-3D-Pacific model
 STOFS_SOURCE = "station"  # "station" (small, recommended) or "mesh" (nearest node)
 STOFS_VERIFY_SSL = False  # Set to True if behind firewall without SSL issues
 
+# NOAA P-ETSS (probabilistic extra-tropical surge + tide, ~4 days, MLLW) with 10-90% ensemble range
+DOWNLOAD_PETSS = True
+PETSS_ENSEMBLE = "naefs"  # "naefs" (GEFS+CMC) or "gefs"
+
 # ===============================================================================
 # USER-SPECIFIED ANALYSIS PERIOD (For timeseries and boxplot analysis)
 # ===============================================================================
@@ -170,6 +177,8 @@ except Exception as e:
 # Supplement with preliminary 6-min observations and predictions through the coming March
 print("\nSupplementing archive with preliminary 6-min data and future predictions...")
 datum = load_gauge_datum(gauge_id)
+gauge_datums = load_gauge_datums(gauge_id)
+gauge_vdatums = load_gauge_vdatums(gauge_id)
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 water_levels = supplement_tide_gauge_data(gauge_id, water_levels, datum)  # already in feet
 M_TO_FT = 3.28084  # STOFS forecasts are in meters
@@ -219,6 +228,40 @@ if DOWNLOAD_STOFS:
         stofs_result = None
 else:
     print("\nSTOFS forecast download is disabled (DOWNLOAD_STOFS = False)")
+
+# ===============================================================================
+# STEP 2c: OPTIONAL - DOWNLOAD NOAA P-ETSS FORECAST
+# ===============================================================================
+
+petss_result = None
+petss_ft = None  # P-ETSS in feet (MLLW), columns incl. twl, twl_p10, twl_p90, surge, surge_p10, surge_p90
+if DOWNLOAD_PETSS:
+    print("\n" + "-" * 70)
+    print("DOWNLOADING NOAA P-ETSS FORECAST")
+    print("-" * 70)
+    try:
+        petss_result = download_petss_forecast(
+            gauge_id=gauge_id,
+            output_dir=STOFS_OUTPUT_DIR,
+            ensemble=PETSS_ENSEMBLE,
+            verify_ssl=STOFS_VERIFY_SSL,
+        )
+        petss_m = petss_result["data"].copy()
+        # P-ETSS levels are MLLW; shift level columns (not surge/bias anomalies) to the gauge datum
+        petss_shift_m, _petss_src = datum_offset_m(gauge_datums, "MLLW", datum, gauge_vdatums)
+        level_cols = ["tide_m", "obs_m", "twl_m", "twl_p90_m", "twl_p10_m"]
+        petss_m[level_cols] = petss_m[level_cols] + petss_shift_m
+        petss_ft = (petss_m * M_TO_FT).rename(columns=lambda c: c.removesuffix("_m"))
+        print(f"\n[OK] P-ETSS cycle {petss_result['cycle']:%Y-%m-%d %Hz}")
+        print(f"  Datum: MLLW -> {datum} (shift {petss_shift_m:+.3f} m, {_petss_src})")
+        print(f"  File: {petss_result['csv_file']}")
+    except Exception as e:
+        print(f"\n[FAIL] Error downloading P-ETSS forecast: {e}")
+        logging.error(f"P-ETSS download error: {e}")
+        petss_result = None
+        petss_ft = None
+else:
+    print("\nP-ETSS forecast download is disabled (DOWNLOAD_PETSS = False)")
 
 
 # ===============================================================================
@@ -294,11 +337,22 @@ sscofs_wl = None
 stofs3d_wl = None
 if stofs_result:
     sscofs_wl, stofs3d_wl = extract_both_stofs_forecasts(stofs_result, analysis_start, analysis_end)
-    # Forecasts are in meters; convert to feet
-    if sscofs_wl is not None:
-        sscofs_wl = sscofs_wl * M_TO_FT
+    # Forecasts are in meters; shift to the gauge datum, then convert to feet
+    # STOFS-3D-Pac and SSCOFS are both treated as referenced to local mean sea level (MSL)
+    obs_m = water_levels["waterlevel"] / M_TO_FT
     if stofs3d_wl is not None:
-        stofs3d_wl = stofs3d_wl * M_TO_FT
+        stofs3d_shift_m, _ = datum_offset_m(gauge_datums, "MSL", datum, gauge_vdatums)
+        _chk = estimate_model_offset_m(stofs_result["stofs3d"]["combined_file"], obs_m)
+        print(f"STOFS-3D-Pac (MSL) -> {datum}: shift {stofs3d_shift_m:+.3f} m; "
+              f"check vs gauge obs (before shift) {_chk['offset_m']:+.3f} m, r={_chk['corr']:.3f}")
+        stofs3d_wl = (stofs3d_wl + stofs3d_shift_m) * M_TO_FT
+    if sscofs_wl is not None:
+        # SSCOFS agrees with gauge MSL to within a small bias (checked below), so treat it as MSL
+        sscofs_shift_m, _src = datum_offset_m(gauge_datums, "MSL", datum, gauge_vdatums)
+        _chk = estimate_model_offset_m(stofs_result["sscofs"]["combined_file"], obs_m)
+        print(f"SSCOFS (MSL) -> {datum}: shift {sscofs_shift_m:+.3f} m ({_src}); "
+              f"mean bias vs gauge obs (not removed) {_chk['offset_m']:+.3f} m, r={_chk['corr']:.3f}")
+        sscofs_wl = (sscofs_wl + sscofs_shift_m) * M_TO_FT
 
 # Create 3-axis timeseries plot with both forecasts
 print("\nCreating 3-axis timeseries plot (Water Level, Tides, NTR)...")
@@ -306,6 +360,7 @@ fig = plot_timeseries_3axis(
     water_levels=water_levels,
     sscofs_water_level=sscofs_wl,
     stofs3d_water_level=stofs3d_wl,
+    petss=petss_ft,
     datum=datum,
     start_date=analysis_start,
     end_date=analysis_end,
@@ -353,6 +408,15 @@ if sscofs_wl is not None:
 if stofs3d_wl is not None:
     stofs3d_max_wl = stofs3d_wl.max()
     print(f"STOFS-3D Forecast Max (user period): {stofs3d_max_wl:.2f} ft")
+petss_max_wl = None
+if petss_ft is not None:
+    _pw = petss_ft.loc[analysis_start:analysis_end, "twl"].dropna()
+    if len(_pw) > 0:
+        petss_max_wl = _pw.max()
+        _p90 = petss_ft.loc[_pw.index, "twl_p90"].max()
+        _p10 = petss_ft.loc[_pw.index, "twl_p10"].max()
+        print(f"P-ETSS Forecast Max (user period): {petss_max_wl:.2f} ft "
+              f"(10-90% ensemble range of max: {_p90:.2f} to {_p10:.2f} ft)")
 print(f"Gauge Observed Max (user period): {user_period_max_wl:.2f} ft")
 
 # Plot GPD with gauge max (red) and both forecast models as cross-hairs
@@ -362,6 +426,7 @@ fig = plot_gpd_fit_with_forecast(
     gauge_max_wl=user_period_max_wl,
     sscofs_max_wl=sscofs_max_wl,
     stofs3d_max_wl=stofs3d_max_wl,
+    petss_max_wl=petss_max_wl,
     datum=datum
 )
 output_file = OUTPUT_DIR / f"{gauge_name}_GPD_Fit.png"
@@ -412,6 +477,13 @@ pot_exceedances = pd.Series(analyzer.events.values, name='pot_exceedances')
 # July-June annual maxima of observed water level (years with <80% daily coverage dropped)
 annual_max = annual_maxima_july(wl_series, min_coverage=0.8)
 print(f"Annual maxima (July-June): {len(annual_max)} years")
+# Highest water level across SSCOFS, STOFS-3D and P-ETSS within the analysis period
+_fc_maxes = [s.max() for s in (sscofs_wl, stofs3d_wl) if s is not None and len(s.dropna()) > 0]
+if petss_ft is not None:
+    _pt = petss_ft.loc[(petss_ft.index >= analysis_start) & (petss_ft.index <= analysis_end), 'twl'].dropna()
+    if len(_pt) > 0:
+        _fc_maxes.append(_pt.max())
+forecast_max_wl = max(_fc_maxes) if _fc_maxes else None
 fig = plot_dual_violin_plots(
     king_tides_maxima=king_tides_maxima,
     pot_exceedances=pot_exceedances,
@@ -419,6 +491,7 @@ fig = plot_dual_violin_plots(
     datum=datum,
     metric_name="Water Level",
     annual_maxima=annual_max,
+    forecast_max=forecast_max_wl,
 )
 output_file = OUTPUT_DIR / f"{gauge_name}_Violin_KingTides_POT.png"
 save_figure(fig, output_file)
@@ -476,5 +549,7 @@ if DOWNLOAD_STOFS and stofs_result:
         print(f"  [OK] SSCOFS: {stofs_result['sscofs']['combined_file']}")
     if stofs_result["stofs3d"]:
         print(f"  [OK] STOFS-3D-Pacific: {stofs_result['stofs3d']['combined_file']}")
+if petss_result:
+    print(f"  [OK] P-ETSS ({PETSS_ENSEMBLE}): {petss_result['csv_file']}")
 
 print("\n" + "=" * 70)
